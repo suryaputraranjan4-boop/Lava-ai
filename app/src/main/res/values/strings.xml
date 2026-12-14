@@ -1,0 +1,29 @@
+<resources>
+    <string name="app_name">Lava</string>
+    <string name="lava_wordmark">LAVA</string>
+    <string name="lava_subtitle">AI ASSISTANT</string>
+    <string name="api_key_missing_title">Gemini API Key Required</string>
+    <string name="api_key_missing_body">Add GEMINI_API_KEY in the Secrets panel in AI Studio, then rebuild to connect Lava directly to the Gemini Live API.</string>
+    <string name="accessibility_service_label">LAVA Gesture Executor</string>
+    <string name="accessibility_service_description">Executes Gemini-authorized touch gestures, scrolling, navigation, and text input on your behalf. Never collects unrelated screen data or acts independently.</string>
+    <string name="notification_listener_label">LAVA Notification Assistant</string>
+    <string name="nav_live">Live</string>
+    <string name="nav_screen">Screen</string>
+    <string name="nav_apps">Control</string>
+    <string name="action_start_session">Start Live Session</string>
+    <string name="action_stop_session">End Session</string>
+    <string name="action_interrupt">Interrupt</string>
+    <string name="action_share_screen">Share Screen</string>
+    <string name="action_stop_screen">Stop Sharing</string>
+    <string name="action_capture_now">Capture Frame</string>
+    <string name="notification_channel_name">Lava Live Assistant</string>
+    <string name="notification_channel_desc">Keeps Lava voice listening, barge-in, and screen sharing active while switching apps.</string>
+    <string name="notification_title">Lava is active</string>
+    <string name="command_input_hint">Speak or type a command (English / Hinglish / Hindi)…</string>
+    <string name="home_state_listening">Listening...</string>
+    <string name="home_prompt_default">How can I help you?</string>
+    <string name="home_state_thinking">Thinking...</string>
+    <string name="home_state_speaking">Speaking...</string>
+    <string name="home_state_idle">Ready</string>
+    <string name="home_state_disconnected">Disconnected</string>
+</resources>

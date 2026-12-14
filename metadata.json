@@ -1,0 +1,6 @@
+{
+  "name": "Lava",
+  "description": "Real-time AI voice and screen assistant powered by Gemini Live with barge-in interruption, MediaProjection screen sharing, background operation, and dynamic tool calling.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
