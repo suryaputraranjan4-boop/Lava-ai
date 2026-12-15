@@ -9,6 +9,9 @@ import com.example.data.LavaMemoryRecord
 import com.example.data.LavaMemoryStore
 import com.example.data.LavaMemoryTypes
 import com.example.data.LearnedUiSelector
+import com.example.execution.GeminiErrorCategory
+import com.example.execution.GeminiHttpOutcome
+import com.example.execution.GeminiModelRegistry
 import com.example.execution.SemanticUiRole
 import com.example.execution.UniversalSemanticClassifier
 import com.example.screen.DisplayGeometry
@@ -951,19 +954,22 @@ class ScreenIntelligenceHierarchyTest {
     }
 
     @Test
-    fun visionFallbackUsesGemini31ProOnly_andAutoNormalizes1000ScaleBoxes() {
-        assertEquals("gemini-3.1-pro-preview", KavyaVisionInteractionEngine.SCREEN_VISION_MODEL)
+    fun visionFallbackUsesVerifiedAllowlist_andAutoNormalizes1000ScaleBoxes() {
+        val expectedPrimary = GeminiModelRegistry.VISION_ALLOWLIST.first()
+        assertEquals(expectedPrimary, KavyaVisionInteractionEngine.SCREEN_VISION_MODEL)
         val models = KavyaVisionInteractionEngine.VISION_FALLBACK_MODELS
-        assertEquals(listOf("gemini-3.1-pro-preview"), models)
+        assertTrue(models.isNotEmpty())
+        assertTrue(expectedPrimary in models)
 
-        // Busy-line cooldown tracks Gemini 3.1 Pro cleanly without falling back to unauthorized vision models.
+        // Busy-line cooldown rotates away from overloaded model to verified non-busy allowlist model.
         KavyaVisionInteractionEngine.clearBusyCooldowns()
         val t0 = 100_000L
-        KavyaVisionInteractionEngine.markModelBusy("gemini-3.1-pro-preview", 60_000L, nowMs = t0)
+        KavyaVisionInteractionEngine.markModelBusy(expectedPrimary, 60_000L, nowMs = t0)
         val orderedDuringCooldown = KavyaVisionInteractionEngine.orderModelsAvoidingBusy(models, nowMs = t0 + 1_000L)
-        assertEquals(listOf("gemini-3.1-pro-preview"), orderedDuringCooldown)
+        assertEquals(expectedPrimary, orderedDuringCooldown.last())
+        assertTrue(orderedDuringCooldown.first() != expectedPrimary || models.size == 1)
         val afterRecovery = KavyaVisionInteractionEngine.orderModelsAvoidingBusy(models, nowMs = t0 + 65_000L)
-        assertEquals(listOf("gemini-3.1-pro-preview"), afterRecovery)
+        assertEquals(expectedPrimary, afterRecovery.first())
         KavyaVisionInteractionEngine.clearBusyCooldowns()
 
         val sampleJson = """
@@ -1209,6 +1215,330 @@ class ScreenIntelligenceHierarchyTest {
             geminiFallbackCalled++
         }
         assertEquals(1, geminiFallbackCalled)
+    }
+
+    @Test
+    fun semanticClassifier_rejectsMicrophoneForSearchInput_inFusionAndMemoryValidation() {
+        val micButton = UiElementSnapshot(
+            index = 1,
+            left = 910,
+            top = 110,
+            right = 1010,
+            bottom = 210,
+            contentDescription = "Voice search",
+            viewIdResourceName = "com.google.android.youtube:id/voice_search_button",
+            className = "android.widget.ImageView",
+            packageName = "com.google.android.youtube",
+            isClickable = true,
+            canNativeClick = true,
+        )
+        assertEquals(SemanticUiRole.VOICE_INPUT, UniversalSemanticClassifier.classify(micButton))
+        assertFalse(
+            UniversalSemanticClassifier.isCandidateCompatibleWithTarget(
+                expectedRole = SemanticUiRole.SEARCH_INPUT,
+                candidateRole = SemanticUiRole.VOICE_INPUT,
+                candidateLabel = "Voice search",
+                candidateResourceId = micButton.viewIdResourceName,
+            )
+        )
+
+        val searchBox = UiElementSnapshot(
+            index = 2,
+            left = 120,
+            top = 110,
+            right = 880,
+            bottom = 210,
+            hintText = "Search YouTube",
+            viewIdResourceName = "com.google.android.youtube:id/search_edit_text",
+            className = "android.widget.EditText",
+            packageName = "com.google.android.youtube",
+            isClickable = true,
+            isEditable = true,
+            canNativeClick = true,
+        )
+        val batch = PerceptionFusionMerger.fromAccessibilitySnapshots(listOf(micButton, searchBox), frameVersion = 10L)
+        val fusedState = PerceptionFusionMerger.fuse(
+            expectedFrameVersion = 10L,
+            foregroundPackage = "com.google.android.youtube",
+            screenContext = "SearchScreen",
+            screenDigest = 999,
+            geometry = phoneGeometry,
+            batches = listOf(batch),
+        )
+        val res = PerceptionFusionMerger.resolveTarget(
+            unifiedState = fusedState,
+            targetQuery = "Search",
+            expectedRole = SemanticUiRole.SEARCH_INPUT,
+        )
+        assertTrue(res.resolved)
+        assertEquals(SemanticUiRole.SEARCH_INPUT, res.element?.semanticRole)
+        assertEquals("com.google.android.youtube:id/search_edit_text", res.element?.resourceId)
+
+        // When only microphone exists, resolving SEARCH_INPUT must NOT click mic!
+        val micOnlyState = PerceptionFusionMerger.fuse(
+            expectedFrameVersion = 10L,
+            foregroundPackage = "com.google.android.youtube",
+            screenContext = "SearchScreen",
+            screenDigest = 999,
+            geometry = phoneGeometry,
+            batches = listOf(PerceptionFusionMerger.fromAccessibilitySnapshots(listOf(micButton), frameVersion = 10L)),
+        )
+        val rejectedRes = PerceptionFusionMerger.resolveTarget(
+            unifiedState = micOnlyState,
+            targetQuery = "Voice search",
+            expectedRole = SemanticUiRole.SEARCH_INPUT,
+        )
+        assertFalse(rejectedRes.resolved)
+        assertTrue(rejectedRes.needsGeminiVisionFallback)
+    }
+
+    @Test
+    fun uiMemoryValidation_rejectsRotatedResizedExpiredAndMismatchedContextSelectors() {
+        val now = 1_750_000_000_000L
+        val node = UiElementSnapshot(
+            index = 1,
+            left = 100,
+            top = 120,
+            right = 900,
+            bottom = 220,
+            text = "Search",
+            viewIdResourceName = "com.app:id/search",
+            className = "android.widget.EditText",
+            packageName = "com.app",
+            isClickable = true,
+            isEditable = true,
+            canNativeClick = true,
+        )
+        val baseSelector = LearnedUiSelector(
+            id = "sel_valid",
+            appPackage = "com.app",
+            screenContext = "Home",
+            targetQuery = "Search",
+            viewIdResourceName = "com.app:id/search",
+            className = "android.widget.EditText",
+            label = "Search",
+            hintText = "Search",
+            isSearchControl = true,
+            normCenterX = 0.46f,
+            normCenterY = 0.07f,
+            successCount = 3,
+            updatedAt = now - 60_000L,
+            displayWidthPx = phoneGeometry.widthPx,
+            displayHeightPx = phoneGeometry.heightPx,
+            displayRotation = 0,
+            lastVerifiedAt = now - 60_000L,
+        )
+        val rotated = baseSelector.copy(id = "sel_rotated", displayRotation = 1)
+        val resized = baseSelector.copy(id = "sel_resized", displayWidthPx = 1600)
+        val wrongContext = baseSelector.copy(id = "sel_wrong_ctx", screenContext = "SettingsPage")
+        val expired = baseSelector.copy(id = "sel_expired", lastVerifiedAt = now - (10L * 24 * 60 * 60 * 1000L))
+
+        val result = PerceptionFusionMerger.validateLearnedSelectorsAgainstLiveScreen(
+            selectors = listOf(rotated, resized, wrongContext, expired, baseSelector),
+            liveAccessibilityNodes = listOf(node),
+            foregroundPackage = "com.app",
+            geometry = phoneGeometry,
+            frameVersion = 1L,
+            screenContext = "Home",
+            expectedRole = SemanticUiRole.SEARCH_INPUT,
+            nowMs = now,
+        )
+        assertEquals(ObservationStatus.VERIFIED, result.status)
+        assertEquals(1, result.elements.size)
+        assertEquals("sel_valid", result.elements.first().matchedSelectorId)
+        assertTrue("sel_rotated" in result.staleSelectorIds)
+        assertTrue("sel_resized" in result.staleSelectorIds)
+        assertTrue("sel_expired" in result.staleSelectorIds)
+    }
+
+    @Test
+    fun adaptivePerceptionFusion_earlyExitsAtA11yWithZeroCapture_andCancelsSlowDetector() = runTest {
+        var captureCount = 0
+        var ocrCount = 0
+
+        // Case A: A11y succeeds -> zero capture, zero OCR/OpenCV calls
+        val a11yEarly = PerceptionFusionEngine.resolveTargetAdaptive(
+            targetQuery = "Subscribe",
+            expectedRole = SemanticUiRole.BUTTON,
+            foregroundPackage = "com.google.android.youtube",
+            screenContext = "Video",
+            screenDigest = 101,
+            geometry = phoneGeometry,
+            accessibilityProvider = { fv ->
+                SourceObservationBatch(
+                    source = PerceptionSource.ACCESSIBILITY,
+                    status = ObservationStatus.VERIFIED,
+                    frameVersion = fv,
+                    elements = listOf(
+                        PerceivedElementObservation(
+                            source = PerceptionSource.ACCESSIBILITY,
+                            frameVersion = fv,
+                            capturedAtMs = 1L,
+                            bounds = PixelBounds(700, 900, 980, 990),
+                            text = "Subscribe",
+                            semanticRole = SemanticUiRole.BUTTON,
+                            clickable = true,
+                            canNativeClick = true,
+                            confidence = 0.95f,
+                        )
+                    ),
+                )
+            },
+            uiMemoryProvider = { fv ->
+                SourceObservationBatch(PerceptionSource.UI_MEMORY, ObservationStatus.NOT_DETECTED, fv)
+            },
+            acquireFrameVersion = {
+                captureCount++
+                99L
+            },
+            ocrProvider = { fv ->
+                ocrCount++
+                SourceObservationBatch(PerceptionSource.OCR, ObservationStatus.NOT_DETECTED, fv)
+            },
+        )
+        assertTrue(a11yEarly.resolved)
+        assertEquals(PerceptionSource.ACCESSIBILITY, a11yEarly.earlyExitedAtSource)
+        assertEquals(0, captureCount)
+        assertEquals(0, ocrCount)
+
+        // Case B: A11y + UI Memory miss -> lazy single capture + OpenCV beats slow OCR and ignores late branch
+        var lazyCaptureCalls = 0
+        val earlyVisualWin = PerceptionFusionEngine.resolveTargetAdaptive(
+            targetQuery = "Download",
+            expectedRole = SemanticUiRole.BUTTON,
+            foregroundPackage = "com.example.browser",
+            screenContext = "Page",
+            screenDigest = 202,
+            geometry = phoneGeometry,
+            accessibilityProvider = { fv ->
+                SourceObservationBatch(PerceptionSource.ACCESSIBILITY, ObservationStatus.NOT_DETECTED, fv)
+            },
+            uiMemoryProvider = { fv ->
+                SourceObservationBatch(PerceptionSource.UI_MEMORY, ObservationStatus.NOT_DETECTED, fv)
+            },
+            acquireFrameVersion = {
+                lazyCaptureCalls++
+                55L
+            },
+            openCvProvider = { fv ->
+                delay(15L)
+                SourceObservationBatch(
+                    source = PerceptionSource.OPENCV,
+                    status = ObservationStatus.VERIFIED,
+                    frameVersion = fv,
+                    elements = listOf(
+                        PerceivedElementObservation(
+                            source = PerceptionSource.OPENCV,
+                            frameVersion = fv,
+                            capturedAtMs = 1L,
+                            bounds = PixelBounds(400, 1200, 680, 1300),
+                            text = "Download",
+                            semanticRole = SemanticUiRole.BUTTON,
+                            clickable = true,
+                            confidence = 0.90f,
+                        )
+                    ),
+                )
+            },
+            ocrProvider = { fv ->
+                delay(400L)
+                SourceObservationBatch(
+                    source = PerceptionSource.OCR,
+                    status = ObservationStatus.VERIFIED,
+                    frameVersion = fv,
+                    elements = listOf(
+                        PerceivedElementObservation(
+                            source = PerceptionSource.OCR,
+                            frameVersion = fv,
+                            capturedAtMs = 1L,
+                            bounds = PixelBounds(400, 1200, 680, 1300),
+                            text = "Download",
+                            semanticRole = SemanticUiRole.BUTTON,
+                            confidence = 0.88f,
+                        )
+                    ),
+                )
+            },
+        )
+        assertTrue(earlyVisualWin.resolved)
+        assertEquals(1, lazyCaptureCalls)
+        assertEquals(PerceptionSource.OPENCV, earlyVisualWin.earlyExitedAtSource)
+        assertEquals(1, earlyVisualWin.lateResultsIgnoredCount)
+    }
+
+    @Test
+    fun geminiModelRegistry_handlesDiscovery429RetryDelay404RetiredAndStopsOn401Or403() {
+        GeminiModelRegistry.clearDiscoveryAndCooldowns()
+        try {
+            val discoveryJson = """
+                {
+                  "models": [
+                    {"name": "models/gemini-3.5-flash-lite", "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/gemini-3.8-flash", "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/gemini-legacy-embed", "supportedGenerationMethods": ["embedContent"]}
+                  ]
+                }
+            """.trimIndent()
+            val discovered = GeminiModelRegistry.parseDiscoveredGenerateContentModels(discoveryJson)
+            assertEquals(setOf("gemini-3.5-flash-lite", "gemini-3.8-flash"), discovered)
+            GeminiModelRegistry.setDiscoveredModelsForTest(discovered, nowMs = 1_000L)
+
+            // Retry delay parsing + HTTP error classification
+            val body429 = """{"error":{"code":429,"details":[{"retryDelay":"25s"}]}}"""
+            assertEquals(25_000L, GeminiModelRegistry.parseRetryDelayMs(body429))
+            assertEquals(GeminiErrorCategory.RATE_LIMITED_429, GeminiModelRegistry.classifyHttpFailure(429, body429))
+            assertEquals(GeminiErrorCategory.INVALID_API_KEY_401, GeminiModelRegistry.classifyHttpFailure(401, ""))
+            assertEquals(GeminiErrorCategory.PERMISSION_OR_BILLING_403, GeminiModelRegistry.classifyHttpFailure(403, ""))
+            assertEquals(GeminiErrorCategory.RETIRED_OR_UNSUPPORTED_MODEL, GeminiModelRegistry.classifyHttpFailure(404, ""))
+
+            // Fallback chain: model 1 -> 404 (retired), model 2 -> 429 (busy), stops cleanly or succeeds if another exists
+            GeminiModelRegistry.setDiscoveredModelsForTest(null)
+            var t = 10_000L
+            val allowlist = listOf("gemini-3.5-flash-lite", "gemini-4-hydrogen", "gemini-3.8-flash")
+            val (okResult, trace) = GeminiModelRegistry.executeWithModelFallback(
+                roleAllowlist = allowlist,
+                apiKey = "test-key",
+                nowMs = { t },
+            ) { model ->
+                when (model) {
+                    "gemini-3.5-flash-lite" -> GeminiHttpOutcome(
+                        httpCode = 404,
+                        errorCategory = GeminiErrorCategory.RETIRED_OR_UNSUPPORTED_MODEL,
+                        errorMessage = "Model retired",
+                    ) to null
+                    "gemini-4-hydrogen" -> GeminiHttpOutcome(
+                        httpCode = 429,
+                        errorCategory = GeminiErrorCategory.RATE_LIMITED_429,
+                        errorMessage = "Busy",
+                        retryDelayMs = 25_000L,
+                    ) to null
+                    else -> GeminiHttpOutcome(bodyText = "{}", httpCode = 200) to "SUCCESS"
+                }
+            }
+            assertEquals("SUCCESS", okResult)
+            assertEquals("gemini-3.8-flash", trace.modelUsed)
+            assertEquals(allowlist, trace.attemptedModels)
+            assertTrue(GeminiModelRegistry.isModelRetired("gemini-3.5-flash-lite"))
+            assertTrue(GeminiModelRegistry.isModelInCooldown("gemini-4-hydrogen", nowMs = t + 5_000L))
+            assertFalse(GeminiModelRegistry.isModelInCooldown("gemini-4-hydrogen", nowMs = t + 30_000L))
+
+            // 401/403 must stop IMMEDIATELY after 1 attempt — zero wasted failover loops!
+            val (_, fatalTrace) = GeminiModelRegistry.executeWithModelFallback<String>(
+                roleAllowlist = listOf("gemini-3.8-flash", "gemini-4-hydrogen"),
+                apiKey = "bad-key",
+            ) {
+                GeminiHttpOutcome(
+                    httpCode = 401,
+                    errorCategory = GeminiErrorCategory.INVALID_API_KEY_401,
+                    errorMessage = "API key invalid",
+                ) to null
+            }
+            assertTrue(fatalTrace.stoppedOnFatalError)
+            assertEquals(1, fatalTrace.attemptedModels.size)
+            assertEquals(GeminiErrorCategory.INVALID_API_KEY_401, fatalTrace.errorCategory)
+        } finally {
+            GeminiModelRegistry.clearDiscoveryAndCooldowns()
+        }
     }
 
     private class InMemoryLavaMemoryDao(

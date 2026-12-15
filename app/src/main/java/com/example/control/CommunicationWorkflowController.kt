@@ -68,12 +68,32 @@ class CommunicationWorkflowController(
         CommunicationResult(true, "Matching contacts:\n${lines.joinToString("\n")}")
     }
 
-    suspend fun prepareWhatsAppMessage(recipient: String, message: String): CommunicationResult =
+    fun installedWhatsAppPackage(): String? = when {
+        isPackageInstalled("com.whatsapp") -> "com.whatsapp"
+        isPackageInstalled("com.whatsapp.w4b") -> "com.whatsapp.w4b"
+        else -> null
+    }
+
+    fun isWhatsAppInstalled(): Boolean = installedWhatsAppPackage() != null
+
+    suspend fun prepareWhatsAppMessage(
+        recipient: String,
+        message: String,
+        allowBrowserFallback: Boolean = false,
+    ): CommunicationResult =
         withContext(Dispatchers.IO) {
             val trimmedRecipient = recipient.trim()
             val trimmedMsg = message.trim()
             if (trimmedRecipient.isEmpty()) {
                 return@withContext CommunicationResult(false, "Specify a WhatsApp recipient name or phone number.")
+            }
+
+            val waPackage = installedWhatsAppPackage()
+            if (waPackage == null && !allowBrowserFallback) {
+                return@withContext CommunicationResult(
+                    success = false,
+                    message = "WhatsApp is not installed on this mobile. Ask the user whether to open WhatsApp in Chrome browser or send an SMS instead.",
+                )
             }
 
             // If there is an active WhatsApp notification from this exact recipient supporting quick reply,
@@ -105,17 +125,17 @@ class CommunicationWorkflowController(
             val uri = Uri.parse("https://api.whatsapp.com/send?phone=$normalizedDigits&text=$encodedText")
             val intent = Intent(Intent.ACTION_VIEW, uri).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                // Prefer installed WhatsApp package directly (never route through Chrome)
-                when {
-                    isPackageInstalled("com.whatsapp") -> setPackage("com.whatsapp")
-                    isPackageInstalled("com.whatsapp.w4b") -> setPackage("com.whatsapp.w4b")
+                // Always scope to installed WhatsApp package (never leak to Chrome unless explicitly confirmed)
+                if (waPackage != null) {
+                    setPackage(waPackage)
                 }
             }
             return@withContext runCatching {
                 context.startActivity(intent)
+                val channelLabel = if (waPackage != null) "WhatsApp" else "Browser (WhatsApp Web)"
                 CommunicationResult(
                     success = true,
-                    message = "Opened WhatsApp chat with ${resolved.displayLabel} (${resolved.phoneNumber}) pre-filled with your message. Ready to Send.",
+                    message = "Opened $channelLabel chat with ${resolved.displayLabel} (${resolved.phoneNumber}) pre-filled with your message. Ready to Send.",
                     requiresManualSendStep = true,
                 )
             }.getOrElse { err ->

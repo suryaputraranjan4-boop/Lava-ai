@@ -23,6 +23,7 @@ enum class SemanticUiRole {
     SCROLL_CONTAINER,
     DIALOG,
     BACK_BUTTON,
+    VOICE_INPUT,
     UNKNOWN;
 
     val isEditableInputRole: Boolean
@@ -75,6 +76,10 @@ data class ExecutionProgressSnapshot(
  * Infers [SemanticUiRole] purely from live Accessibility attributes and context — never app-specific rules.
  */
 object UniversalSemanticClassifier {
+    private val voiceTokens = listOf(
+        "voice search", "voice_search", "voice input", "microphone", "mic_button", "btn_mic",
+        "ic_mic", "speak now", "dictate", "voice query", "audio search", "search by voice",
+    )
     private val addressTokens = listOf(
         "url_bar", "url_field", "address", "location_bar", "omnibox", "search or type web address",
         "search or type url", "enter url", "web address", "website",
@@ -97,6 +102,16 @@ object UniversalSemanticClassifier {
         "more options", "menu", "overflow", "navigation drawer", "open drawer", "hamburger", "more_vert",
     )
 
+    fun isVoiceOrMicLabel(rawLabel: String?, resourceId: String? = null): Boolean {
+        val labelLow = rawLabel?.trim()?.lowercase(Locale.US).orEmpty()
+        val idLow = resourceId?.substringAfterLast('/')?.lowercase(Locale.US).orEmpty()
+        val combined = "$idLow $labelLow".trim()
+        if (combined.isEmpty()) return false
+        if (voiceTokens.any { combined.contains(it) }) return true
+        return Regex("""\bmic\b|\bvoice\b""").containsMatchIn(combined) &&
+            !combined.contains("search bar") && !combined.contains("search box")
+    }
+
     fun classify(element: UiElementSnapshot, screenContext: String? = null): SemanticUiRole {
         val cls = element.className?.lowercase(Locale.US).orEmpty()
         val id = element.viewIdResourceName?.substringAfterLast('/')?.lowercase(Locale.US).orEmpty()
@@ -113,6 +128,10 @@ object UniversalSemanticClassifier {
         }
 
         val isEditableLike = element.isEditable || cls.contains("edittext") || cls.contains("autocompletetextview")
+        if (!isEditableLike && isVoiceOrMicLabel("$text $desc $hint", id)) {
+            return SemanticUiRole.VOICE_INPUT
+        }
+
         if (isEditableLike) {
             if (addressTokens.any { combined.contains(it) }) return SemanticUiRole.ADDRESS_INPUT
             if (composerTokens.any { combined.contains(it) }) return SemanticUiRole.MESSAGE_COMPOSER
@@ -166,11 +185,15 @@ object UniversalSemanticClassifier {
 
     /**
      * Checks whether a candidate node's semantic role is safely compatible with [expectedRole].
-     * Strictly prevents typing search text into a message composer, URLs into a generic field, etc.
+     * Strictly prevents typing search text into a message composer, URLs into a generic field,
+     * or tapping microphone/voice buttons when targeting search/text fields.
      */
     fun isRoleCompatible(candidateRole: SemanticUiRole, expectedRole: SemanticUiRole): Boolean {
         if (expectedRole == SemanticUiRole.UNKNOWN) return true
         if (candidateRole == expectedRole) return true
+        if (candidateRole == SemanticUiRole.VOICE_INPUT && expectedRole != SemanticUiRole.VOICE_INPUT) {
+            return false
+        }
         return when (expectedRole) {
             SemanticUiRole.SEARCH_INPUT -> candidateRole == SemanticUiRole.ADDRESS_INPUT || candidateRole == SemanticUiRole.TEXT_INPUT
             SemanticUiRole.ADDRESS_INPUT -> candidateRole == SemanticUiRole.SEARCH_INPUT
@@ -180,5 +203,20 @@ object UniversalSemanticClassifier {
             SemanticUiRole.BUTTON -> candidateRole == SemanticUiRole.SEND_BUTTON || candidateRole == SemanticUiRole.TAB || candidateRole == SemanticUiRole.MENU || candidateRole == SemanticUiRole.BACK_BUTTON
             else -> false
         }
+    }
+
+    fun isCandidateCompatibleWithTarget(
+        expectedRole: SemanticUiRole,
+        candidateRole: SemanticUiRole,
+        candidateLabel: String?,
+        candidateResourceId: String? = null,
+    ): Boolean {
+        if (expectedRole != SemanticUiRole.VOICE_INPUT &&
+            expectedRole != SemanticUiRole.UNKNOWN &&
+            isVoiceOrMicLabel(candidateLabel, candidateResourceId)
+        ) {
+            return false
+        }
+        return isRoleCompatible(candidateRole, expectedRole)
     }
 }

@@ -15,6 +15,276 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 
+enum class GeminiErrorCategory {
+    NONE,
+    RATE_LIMITED_429,
+    OVERLOAD_503,
+    SERVER_500,
+    GATEWAY_504,
+    TIMEOUT,
+    RETIRED_OR_UNSUPPORTED_MODEL,
+    INVALID_REQUEST_400,
+    INVALID_API_KEY_401,
+    PERMISSION_OR_BILLING_403,
+    NETWORK_ERROR,
+    UNKNOWN;
+
+    val isFatalAuthOrBilling: Boolean
+        get() = this == INVALID_API_KEY_401 || this == PERMISSION_OR_BILLING_403
+}
+
+data class GeminiHttpOutcome(
+    val bodyText: String? = null,
+    val httpCode: Int = 0,
+    val errorCategory: GeminiErrorCategory = GeminiErrorCategory.NONE,
+    val errorMessage: String = "",
+    val retryDelayMs: Long? = null,
+) {
+    val isSuccess: Boolean get() = bodyText != null && errorCategory == GeminiErrorCategory.NONE
+}
+
+data class ModelFallbackTrace(
+    val modelUsed: String? = null,
+    val attemptedModels: List<String> = emptyList(),
+    val failureReason: String? = null,
+    val errorCategory: GeminiErrorCategory = GeminiErrorCategory.NONE,
+    val stoppedOnFatalError: Boolean = false,
+)
+
+/**
+ * Shared verified Gemini model registry & bounded fallback policy used by BOTH [FastAiCommandPlanner]
+ * and [com.example.screen.KavyaVisionInteractionEngine].
+ *
+ * Design notes:
+ * - Only non-retired active Gemini models are listed in the curated allowlists.
+ * - Optional `/v1beta/models` discovery filters for models advertising `"generateContent"` intersected
+ *   with the curated allowlist. Discovery alone does NOT prove free-tier quota eligibility; runtime
+ *   `429` (`retryDelay`), `5xx`, `404` retired-model skipping, and immediate `401`/`403` termination
+ *   provide authoritative quota and auth protection.
+ */
+object GeminiModelRegistry {
+    const val GEMINI_REST_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+    private const val DISCOVERY_TTL_MS = 10 * 60_000L
+
+    val PLANNER_ALLOWLIST = listOf(
+        "gemini-3.5-flash-lite",
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+        "gemini-3.1-flash-lite",
+    )
+
+    val VISION_ALLOWLIST = listOf(
+        "gemini-3.8-flash",
+        "gemini-4-hydrogen",
+        "gemini-3.5-flash-lite",
+        "gemini-3.6-flash",
+    )
+
+    private val busyUntilMs = ConcurrentHashMap<String, Long>()
+    private val retiredModels = ConcurrentHashMap<String, Boolean>()
+
+    @Volatile
+    private var discoveredGenerateContentModels: Set<String>? = null
+
+    @Volatile
+    private var discoveredAtMs: Long = 0L
+
+    fun markModelBusy(modelId: String, cooldownMs: Long, nowMs: Long = System.currentTimeMillis()) {
+        busyUntilMs[modelId] = nowMs + cooldownMs.coerceIn(2_000L, 180_000L)
+    }
+
+    fun markModelRetired(modelId: String) {
+        retiredModels[modelId] = true
+    }
+
+    fun isModelInCooldown(modelId: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+        return (busyUntilMs[modelId] ?: 0L) > nowMs
+    }
+
+    fun isModelRetired(modelId: String): Boolean = retiredModels[modelId] == true
+
+    fun clearDiscoveryAndCooldowns() {
+        busyUntilMs.clear()
+        retiredModels.clear()
+        discoveredGenerateContentModels = null
+        discoveredAtMs = 0L
+    }
+
+    fun setDiscoveredModelsForTest(models: Set<String>?, nowMs: Long = System.currentTimeMillis()) {
+        discoveredGenerateContentModels = models
+        discoveredAtMs = nowMs
+    }
+
+    fun parseDiscoveredGenerateContentModels(modelsListJson: String): Set<String> {
+        if (modelsListJson.isBlank()) return emptySet()
+        val found = LinkedHashSet<String>()
+        val objRegex = Regex("""\{[^{}]*"name"\s*:\s*"models/([^"]+)"[^{}]*"supportedGenerationMethods"\s*:\s*\[([^\]]*)\]""")
+        for (m in objRegex.findAll(modelsListJson)) {
+            val id = m.groupValues[1].trim()
+            val methods = m.groupValues[2]
+            if (id.isNotEmpty() && methods.contains("generateContent", ignoreCase = true)) {
+                found.add(id)
+            }
+        }
+        return found
+    }
+
+    fun refreshDiscoveryIfNeeded(
+        httpClient: OkHttpClient,
+        apiKey: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        if (apiKey.isBlank()) return
+        val cached = discoveredGenerateContentModels
+        if (cached != null && (nowMs - discoveredAtMs) < DISCOVERY_TTL_MS) return
+
+        val req = Request.Builder()
+            .url("$GEMINI_REST_BASE?key=$apiKey")
+            .get()
+            .build()
+        runCatching {
+            httpClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val body = resp.body?.string().orEmpty()
+                    val parsed = parseDiscoveredGenerateContentModels(body)
+                    if (parsed.isNotEmpty()) {
+                        discoveredGenerateContentModels = parsed
+                        discoveredAtMs = nowMs
+                    }
+                }
+            }
+        }
+    }
+
+    fun getVerifiedCandidateModels(
+        roleAllowlist: List<String>,
+        nowMs: Long = System.currentTimeMillis(),
+    ): List<String> {
+        val discovered = discoveredGenerateContentModels
+            ?.takeIf { (nowMs - discoveredAtMs) < DISCOVERY_TTL_MS }
+        val nonRetired = roleAllowlist.filterNot { isModelRetired(it) }
+        val pool = if (!discovered.isNullOrEmpty()) {
+            val intersected = nonRetired.filter { it in discovered }
+            if (intersected.isNotEmpty()) intersected else nonRetired
+        } else {
+            nonRetired
+        }
+        val healthy = ArrayList<String>(pool.size)
+        val busy = ArrayList<Pair<String, Long>>()
+        for (model in pool) {
+            val until = busyUntilMs[model] ?: 0L
+            if (until <= nowMs) healthy.add(model) else busy.add(model to until)
+        }
+        return healthy + busy.sortedBy { it.second }.map { it.first }
+    }
+
+    fun parseRetryDelayMs(responseBody: String): Long? {
+        if (responseBody.isBlank()) return null
+        val secMatch = Regex(""""retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"""").find(responseBody)
+        if (secMatch != null) {
+            val secs = secMatch.groupValues[1].toDoubleOrNull()
+            if (secs != null && secs > 0.0) return (secs * 1000.0).toLong().coerceIn(1_000L, 180_000L)
+        }
+        val msMatch = Regex(""""retryDelay"\s*:\s*"(\d+)ms"""").find(responseBody)
+        if (msMatch != null) {
+            return msMatch.groupValues[1].toLongOrNull()?.coerceIn(1_000L, 180_000L)
+        }
+        return null
+    }
+
+    fun classifyHttpFailure(httpCode: Int, responseBody: String = ""): GeminiErrorCategory {
+        val low = responseBody.lowercase(Locale.US)
+        return when (httpCode) {
+            400 -> if (low.contains("retired") || low.contains("deprecated") || low.contains("no longer supported")) {
+                GeminiErrorCategory.RETIRED_OR_UNSUPPORTED_MODEL
+            } else {
+                GeminiErrorCategory.INVALID_REQUEST_400
+            }
+            401 -> GeminiErrorCategory.INVALID_API_KEY_401
+            403 -> GeminiErrorCategory.PERMISSION_OR_BILLING_403
+            404 -> GeminiErrorCategory.RETIRED_OR_UNSUPPORTED_MODEL
+            429 -> GeminiErrorCategory.RATE_LIMITED_429
+            500 -> GeminiErrorCategory.SERVER_500
+            502, 503 -> GeminiErrorCategory.OVERLOAD_503
+            504 -> GeminiErrorCategory.GATEWAY_504
+            else -> GeminiErrorCategory.UNKNOWN
+        }
+    }
+
+    inline fun <T> executeWithModelFallback(
+        roleAllowlist: List<String>,
+        apiKey: String,
+        maxAttempts: Int = roleAllowlist.size,
+        nowMs: () -> Long = { System.currentTimeMillis() },
+        invokeModel: (modelId: String) -> Pair<GeminiHttpOutcome, T?>,
+    ): Pair<T?, ModelFallbackTrace> {
+        if (apiKey.isBlank()) {
+            return null to ModelFallbackTrace(
+                failureReason = "API key is missing.",
+                errorCategory = GeminiErrorCategory.INVALID_API_KEY_401,
+                stoppedOnFatalError = true,
+            )
+        }
+        val candidates = getVerifiedCandidateModels(roleAllowlist, nowMs()).take(maxAttempts.coerceAtLeast(1))
+        if (candidates.isEmpty()) {
+            return null to ModelFallbackTrace(
+                failureReason = "No verified non-retired models remaining.",
+                errorCategory = GeminiErrorCategory.RETIRED_OR_UNSUPPORTED_MODEL,
+            )
+        }
+        val attempted = ArrayList<String>(candidates.size)
+        var lastCategory = GeminiErrorCategory.NONE
+        var lastReason: String? = null
+
+        for (model in candidates) {
+            attempted.add(model)
+            val (httpOutcome, parsed) = invokeModel(model)
+            if (httpOutcome.isSuccess && parsed != null) {
+                return parsed to ModelFallbackTrace(
+                    modelUsed = model,
+                    attemptedModels = attempted,
+                    errorCategory = GeminiErrorCategory.NONE,
+                )
+            }
+            lastCategory = httpOutcome.errorCategory
+            lastReason = httpOutcome.errorMessage.ifBlank { "HTTP ${httpOutcome.httpCode}" }
+
+            when (httpOutcome.errorCategory) {
+                GeminiErrorCategory.INVALID_API_KEY_401,
+                GeminiErrorCategory.PERMISSION_OR_BILLING_403 -> {
+                    // Fatal auth/billing errors must terminate immediately — zero wasted failover loops!
+                    return null to ModelFallbackTrace(
+                        modelUsed = null,
+                        attemptedModels = attempted,
+                        failureReason = lastReason,
+                        errorCategory = httpOutcome.errorCategory,
+                        stoppedOnFatalError = true,
+                    )
+                }
+                GeminiErrorCategory.RETIRED_OR_UNSUPPORTED_MODEL -> markModelRetired(model)
+                GeminiErrorCategory.RATE_LIMITED_429 -> {
+                    val cooldown = httpOutcome.retryDelayMs ?: 60_000L
+                    markModelBusy(model, cooldown, nowMs())
+                }
+                GeminiErrorCategory.OVERLOAD_503,
+                GeminiErrorCategory.SERVER_500,
+                GeminiErrorCategory.GATEWAY_504 -> markModelBusy(model, 45_000L, nowMs())
+                GeminiErrorCategory.TIMEOUT,
+                GeminiErrorCategory.NETWORK_ERROR -> markModelBusy(model, 25_000L, nowMs())
+                else -> Unit
+            }
+        }
+
+        return null to ModelFallbackTrace(
+            modelUsed = null,
+            attemptedModels = attempted,
+            failureReason = lastReason ?: "All fallback models exhausted.",
+            errorCategory = lastCategory,
+        )
+    }
+}
+
 data class ProvisionalTranscriptPrep(
     val partialTranscript: String = "",
     val prefetchedPackages: List<String> = emptyList(),
@@ -45,9 +315,9 @@ data class ValidatedPlanResult(
  * Ultra-fast (<2s) AI hybrid command planner for complex freeform English / Hindi / Hinglish
  * natural-language commands and dynamic mid-execution plan revisions.
  *
- * Uses Gemini Flash with low-latency thinking config, `temperature = 0.0`, and strict JSON output
- * so complex multi-step commands are understood accurately within ~0.6–1.8s, while normal
- * conversation cleanly returns [CommandClassification.NormalChat].
+ * Uses [GeminiModelRegistry] verified non-retired models with low-latency thinking config,
+ * `temperature = 0.0`, `401`/`403` immediate termination, `429`/`5xx`/`404` bounded failover,
+ * and strict JSON output so complex multi-step commands are understood accurately within ~0.6–1.8s.
  */
 class FastAiCommandPlanner(
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
@@ -57,13 +327,13 @@ class FastAiCommandPlanner(
         .build(),
 ) {
 
+    @Volatile
+    var lastFallbackTrace: ModelFallbackTrace = ModelFallbackTrace()
+        private set
+
     /**
-     * Understands the user's intent first, then decomposes actionable requests into clean steps.
-     *
-     * Returns:
-     * - [CommandClassification.ActionPlan] when Gemini understood an actionable command.
-     * - [CommandClassification.NormalChat] when Gemini explicitly classified it as normal chat.
-     * - `null` if offline, no API key, HTTP error, or timeout (so caller can fall back locally).
+     * Understands the user's intent first (receiving BOTH [rawCommand] intact and compact
+     * [localAnalysis] / [context]), then decomposes actionable requests into clean steps.
      */
     suspend fun classifyWithTimeout(
         rawCommand: String,
@@ -71,12 +341,15 @@ class FastAiCommandPlanner(
         apiKey: String?,
         timeoutMs: Long = 2200L,
         taskId: String = "ai_task_${System.currentTimeMillis()}",
+        localAnalysis: LocalNlpAnalysis? = null,
+        context: CommandResolutionContext? = null,
     ): CommandClassification? {
         val key = apiKey?.trim().orEmpty()
         if (key.isEmpty() || rawCommand.isBlank()) return null
 
         return withTimeoutOrNull(timeoutMs) {
             withContext(Dispatchers.IO) {
+                runCatching { GeminiModelRegistry.refreshDiscoveryIfNeeded(httpClient, key) }
                 val appHints = installedApps
                     .asSequence()
                     .map { it.label.trim() }
@@ -85,22 +358,26 @@ class FastAiCommandPlanner(
                     .take(45)
                     .joinToString(", ")
 
-                val orderedModels = orderPlannerModelsAvoidingBusy()
-                for (model in orderedModels) {
-                    val payloadJson = buildRequestJson(rawCommand, appHints, model)
-                    val responseText = runCatching {
-                        callGeminiJson(model, key, payloadJson)
-                    }.getOrNull() ?: continue
-
-                    val parsed = parseJsonPlan(
-                        jsonText = responseText,
-                        rawCommand = rawCommand,
-                        installedApps = installedApps,
-                        taskId = taskId,
-                    )
-                    if (parsed != null) return@withContext parsed
+                val (result, trace) = GeminiModelRegistry.executeWithModelFallback(
+                    roleAllowlist = GeminiModelRegistry.PLANNER_ALLOWLIST,
+                    apiKey = key,
+                ) { model ->
+                    val payloadJson = buildRequestJson(rawCommand, appHints, model, localAnalysis, context)
+                    val httpOutcome = callGeminiJsonOutcome(model, key, payloadJson)
+                    val parsed = if (httpOutcome.isSuccess) {
+                        parseJsonPlan(
+                            jsonText = httpOutcome.bodyText.orEmpty(),
+                            rawCommand = rawCommand,
+                            installedApps = installedApps,
+                            taskId = taskId,
+                        )
+                    } else {
+                        null
+                    }
+                    httpOutcome to parsed
                 }
-                null
+                lastFallbackTrace = trace
+                result
             }
         }
     }
@@ -130,8 +407,10 @@ class FastAiCommandPlanner(
                     .take(45)
                     .joinToString(", ")
 
-                val orderedModels = orderPlannerModelsAvoidingBusy()
-                for (model in orderedModels) {
+                val (result, trace) = GeminiModelRegistry.executeWithModelFallback(
+                    roleAllowlist = GeminiModelRegistry.PLANNER_ALLOWLIST,
+                    apiKey = key,
+                ) { model ->
                     val payloadJson = buildRevisionRequestJson(
                         followUpCommand = followUpCommand,
                         activeTask = activeTask,
@@ -139,24 +418,26 @@ class FastAiCommandPlanner(
                         appHints = appHints,
                         modelId = model,
                     )
-                    val responseText = runCatching {
-                        callGeminiJson(model, key, payloadJson)
-                    }.getOrNull() ?: continue
-
-                    val revision = parseRevisionJson(
-                        jsonText = responseText,
-                        followUpCommand = followUpCommand,
-                        installedApps = installedApps,
-                    )
-                    if (revision != null) return@withContext revision
+                    val httpOutcome = callGeminiJsonOutcome(model, key, payloadJson)
+                    val revision = if (httpOutcome.isSuccess) {
+                        parseRevisionJson(
+                            jsonText = httpOutcome.bodyText.orEmpty(),
+                            followUpCommand = followUpCommand,
+                            installedApps = installedApps,
+                        )
+                    } else {
+                        null
+                    }
+                    httpOutcome to revision
                 }
-                null
+                lastFallbackTrace = trace
+                result
             }
         }
     }
 
-    private fun callGeminiJson(modelId: String, apiKey: String, payloadJson: String): String? {
-        val url = "$GEMINI_REST_BASE/$modelId:generateContent?key=$apiKey"
+    private fun callGeminiJsonOutcome(modelId: String, apiKey: String, payloadJson: String): GeminiHttpOutcome {
+        val url = "${GeminiModelRegistry.GEMINI_REST_BASE}/$modelId:generateContent?key=$apiKey"
         val body = payloadJson.toRequestBody(JSON_MEDIA_TYPE)
         val req = Request.Builder()
             .url(url)
@@ -165,43 +446,65 @@ class FastAiCommandPlanner(
 
         return try {
             httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    when (resp.code) {
-                        429 -> busyPlannerUntilMs[modelId] = System.currentTimeMillis() + 60_000L
-                        500, 502, 503, 504 -> busyPlannerUntilMs[modelId] = System.currentTimeMillis() + 45_000L
-                    }
-                    Log.w(TAG, "FastAiCommandPlanner model=$modelId HTTP ${resp.code}")
-                    return null
-                }
                 val raw = resp.body?.string().orEmpty()
-                if (raw.isBlank()) return null
-                val root = parseJsonObject(raw) ?: return null
-                val candidates = root["candidates"] as? List<*> ?: return null
-                val first = candidates.firstOrNull() as? Map<*, *> ?: return null
-                val content = first["content"] as? Map<*, *> ?: return null
-                val parts = content["parts"] as? List<*> ?: return null
+                if (!resp.isSuccessful) {
+                    val cat = GeminiModelRegistry.classifyHttpFailure(resp.code, raw)
+                    val retryDelay = GeminiModelRegistry.parseRetryDelayMs(raw)
+                    Log.w(TAG, "FastAiCommandPlanner model=$modelId HTTP ${resp.code} ($cat)")
+                    return GeminiHttpOutcome(
+                        httpCode = resp.code,
+                        errorCategory = cat,
+                        errorMessage = "HTTP ${resp.code}",
+                        retryDelayMs = retryDelay,
+                    )
+                }
+                if (raw.isBlank()) {
+                    return GeminiHttpOutcome(
+                        errorCategory = GeminiErrorCategory.UNKNOWN,
+                        errorMessage = "Empty Gemini response",
+                    )
+                }
+                val root = parseJsonObject(raw)
+                    ?: return GeminiHttpOutcome(errorCategory = GeminiErrorCategory.UNKNOWN, errorMessage = "Invalid JSON envelope")
+                val candidates = root["candidates"] as? List<*>
+                val first = candidates?.firstOrNull() as? Map<*, *>
+                val content = first?.get("content") as? Map<*, *>
+                val parts = content?.get("parts") as? List<*>
                 val sb = StringBuilder()
-                for (part in parts) {
-                    val pMap = part as? Map<*, *> ?: continue
-                    val text = pMap["text"]?.toString().orEmpty()
+                parts?.forEach { part ->
+                    val text = (part as? Map<*, *>)?.get("text")?.toString().orEmpty()
                     if (text.isNotBlank()) sb.append(text)
                 }
-                sb.toString().trim().takeIf { it.isNotEmpty() }
+                val extracted = sb.toString().trim()
+                if (extracted.isEmpty()) {
+                    GeminiHttpOutcome(errorCategory = GeminiErrorCategory.UNKNOWN, errorMessage = "No text candidate")
+                } else {
+                    GeminiHttpOutcome(bodyText = extracted, httpCode = resp.code, errorCategory = GeminiErrorCategory.NONE)
+                }
             }
+        } catch (e: java.net.SocketTimeoutException) {
+            Log.w(TAG, "FastAiCommandPlanner model=$modelId timeout")
+            GeminiHttpOutcome(errorCategory = GeminiErrorCategory.TIMEOUT, errorMessage = "Timeout: ${e.message}")
         } catch (e: Exception) {
-            busyPlannerUntilMs[modelId] = System.currentTimeMillis() + 25_000L
             Log.w(TAG, "FastAiCommandPlanner model=$modelId error=${e.javaClass.simpleName}")
-            null
+            GeminiHttpOutcome(errorCategory = GeminiErrorCategory.NETWORK_ERROR, errorMessage = e.javaClass.simpleName)
         }
     }
 
-    private fun buildRequestJson(rawCommand: String, appHints: String, modelId: String): String {
+    private fun buildRequestJson(
+        rawCommand: String,
+        appHints: String,
+        modelId: String,
+        localAnalysis: LocalNlpAnalysis? = null,
+        context: CommandResolutionContext? = null,
+    ): String {
         val systemPrompt = """
             You are LAVA's Hybrid Natural Language Understanding & Autonomous Step Planning Engine for English, Hindi (Devanagari), and Hinglish (including colloquial/jumbled phrasing like "YouTube khol bhai, lo-fi beats search kar aur pehla video chala de", "Nahi ruk, Chrome nahi YouTube khol", or spoken typos like "than" for "then").
             ALWAYS DO TWO STAGES BEFORE RESPONDING:
             STAGE 1 — UNDERSTAND USER INTENT:
-            Read the ENTIRE sentence carefully and determine what the user truly wants to achieve.
-            If it is normal chat/question (not a device/app task), return {"is_action":false,"understood_goal":"Normal conversation","steps":[]}.
+            Read the ENTIRE original utterance carefully and determine what the user truly wants to achieve.
+            If it is normal chat/greeting/question (not a device/app task — including "Hello karo", "How are you?"), return {"is_action":false,"understood_goal":"Normal conversation","steps":[]}.
+            If critical information is genuinely missing or contradictory and guessing is unsafe, ask ONE clear clarification question: {"is_action":true,"clarification_question":"<One clear question>","steps":[]}.
             If it is an actionable task, write a concise "understood_goal" summarizing ALL distinct tasks the user asked for.
             STAGE 2 — BREAK INTO SHORTEST DIRECT ATOMIC STEPS:
             Decompose the understood goal into the SHORTEST POSSIBLE direct steps with explicit dependencies when needed.
@@ -215,7 +518,8 @@ class FastAiCommandPlanner(
             - Example input: "Pehle Settings open karna, Wi-Fi check karna, phir YouTube par cricket highlights search kar dena."
               CORRECT: {"is_action":true,"understood_goal":"Open Settings, check Wi-Fi, then search cricket highlights on YouTube","steps":[{"id":"s1","action":"open_app","app":"Settings"},{"id":"s2","action":"tap","target":"Wi-Fi","depends_on":["s1"]},{"id":"s3","action":"search","app":"YouTube","query":"cricket highlights"}]}
             - Preserve genuine multi-word search queries like "Tom and Jerry" intact.
-            - Keep native apps native (never substitute Chrome for YouTube/Spotify/WhatsApp/Instagram).
+            - Keep native apps native (NEVER emit open_url like youtube.com/api.whatsapp.com/instagram.com or route via Chrome when the native app is in Installed apps or open on screen).
+            - If the user asks for an app NOT present in Installed apps (and not being installed earlier in the plan), NEVER silently open Chrome! Return {"is_action":true,"clarification_question":"<App> aapke mobile me available nahi hai. Kya main isse Chrome browser me kar du, ya kisi aur installed app me?","understood_goal":"<Goal>","steps":[]}.
             - For genuinely irreversible/consequential actions (deleting files/accounts, payments, final public post publish, form submission), include a "confirm_user" step or set "requires_confirmation":true.
             Allowed step actions (NO step limit — generate as many sequential steps as the complete multi-app task requires):
             - {"id":"<OptionalId>","action":"open_app","app":"<AppName>","depends_on":[...],"verification":"<OptionalCheck>","max_retries":2}
@@ -238,19 +542,38 @@ class FastAiCommandPlanner(
             - {"id":"<OptionalId>","action":"install_apk","source_key":"downloaded_apk","package":"<OptionalPkg>"}
             - {"id":"<OptionalId>","action":"share_attach","app":"<WhatsApp|Gmail|Google Drive|Instagram>","recipient":"<OptionalRecipient>","input_key":"<ContextKey>","text":"<OptionalCaptionOrBody>"}
             - {"id":"<OptionalId>","action":"confirm_user","prompt":"<Consequential action requiring user approval>"}
-            Return ONLY valid JSON: {"is_action":boolean,"understood_goal":string,"summary":string,"steps":[...]}.
+            Return ONLY valid JSON: {"is_action":boolean,"understood_goal":string,"clarification_question":string|null,"summary":string,"steps":[...]}.
         """.trimIndent()
 
         val userPrompt = buildString {
-            append("Command: ")
+            append("Original utterance: ")
             append(rawCommand)
+            if (localAnalysis != null && localAnalysis.resolvedTranscript != rawCommand.trim()) {
+                append("\nResolved references: ").append(localAnalysis.resolvedTranscript)
+            }
+            if (localAnalysis != null && localAnalysis.clauses.size >= 2) {
+                append("\nLocal clauses: ").append(localAnalysis.clauses.joinToString(" | "))
+            }
+            if (context != null) {
+                val ctxParts = listOfNotNull(
+                    context.activeForegroundLabel?.let { "activeForegroundApp=$it" },
+                    context.lastAppLabel?.let { "lastApp=$it" },
+                    context.lastRecipient?.let { "lastRecipient=$it" },
+                    context.lastQuery?.let { "lastQuery=$it" },
+                    context.pendingUnavailableApp?.let { "pendingUnavailableApp=$it" },
+                    context.activeTaskSummary?.let { "activeTask=$it" },
+                )
+                if (ctxParts.isNotEmpty()) {
+                    append("\nPrior context: ").append(ctxParts.joinToString(", "))
+                }
+            }
             if (appHints.isNotBlank()) {
                 append("\nInstalled apps: ")
                 append(appHints)
             }
         }
 
-        val thinkingJson = if (modelId.contains("3.5-flash-lite")) {
+        val thinkingJson = if (modelId.contains("flash-lite")) {
             """"thinkingConfig":{"thinkingBudget":0}"""
         } else {
             """"thinkingConfig":{"thinkingLevel":"minimal"}"""
@@ -294,7 +617,7 @@ class FastAiCommandPlanner(
                 append("\nInstalled apps: ").append(appHints)
             }
         }
-        val thinkingJson = if (modelId.contains("3.5-flash-lite")) {
+        val thinkingJson = if (modelId.contains("flash-lite")) {
             """"thinkingConfig":{"thinkingBudget":0}"""
         } else {
             """"thinkingConfig":{"thinkingLevel":"minimal"}"""
@@ -304,28 +627,11 @@ class FastAiCommandPlanner(
 
     companion object {
         private const val TAG = "FastAiCommandPlanner"
-        private const val GEMINI_REST_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
-        val FAST_PLANNER_MODELS = listOf(
-            "gemini-3.5-flash-lite",
-            "gemini-4-hydrogen",
-            "gemini-3.8-flash",
-        )
-        private val busyPlannerUntilMs = ConcurrentHashMap<String, Long>()
+        val FAST_PLANNER_MODELS: List<String> get() = GeminiModelRegistry.PLANNER_ALLOWLIST
 
-        fun orderPlannerModelsAvoidingBusy(nowMs: Long = System.currentTimeMillis()): List<String> {
-            val healthy = ArrayList<String>(FAST_PLANNER_MODELS.size)
-            val busy = ArrayList<Pair<String, Long>>()
-            for (model in FAST_PLANNER_MODELS) {
-                val until = busyPlannerUntilMs[model] ?: 0L
-                if (until <= nowMs) {
-                    healthy.add(model)
-                } else {
-                    busy.add(model to until)
-                }
-            }
-            return healthy + busy.sortedBy { it.second }.map { it.first }
-        }
+        fun orderPlannerModelsAvoidingBusy(nowMs: Long = System.currentTimeMillis()): List<String> =
+            GeminiModelRegistry.getVerifiedCandidateModels(GeminiModelRegistry.PLANNER_ALLOWLIST, nowMs)
 
         private fun quoteJson(value: String): String {
             val sb = StringBuilder(value.length + 16)
@@ -367,6 +673,13 @@ class FastAiCommandPlanner(
                 .removeSuffix("```")
                 .trim()
             val obj = parseJsonObject(cleanJson) ?: return null
+            val clarification = obj.str("clarification_question")
+            if (clarification.isNotEmpty() && !clarification.equals("null", ignoreCase = true)) {
+                return CommandClassification.NeedsClarification(
+                    question = clarification,
+                    understoodGoal = obj.str("understood_goal"),
+                )
+            }
             val isAction = (obj["is_action"] as? Boolean) ?: false
             if (!isAction) return CommandClassification.NormalChat
 
@@ -377,6 +690,19 @@ class FastAiCommandPlanner(
             var activePkg: String? = null
             var activeLabel: String? = null
             val rawIdToFinalId = linkedMapOf<String, String>()
+            var missingAppName: String? = null
+            var missingActionKind: String? = null
+            var missingQuery: String? = null
+            var missingRecipient: String? = null
+            var missingMessage: String? = null
+            var missingUrl: String? = null
+
+            fun hasPriorInstall(): Boolean = built.any {
+                it.actionKind == StepActionKind.INSTALL_APK ||
+                    it.waitOperationKind == WaitOperationKind.APP_INSTALLATION ||
+                    it.targetPackage == "com.android.vending" ||
+                    it.targetAppQuery?.contains("Play Store", ignoreCase = true) == true
+            }
 
             stepsArr.forEachIndexed { i, elem ->
                 val item = elem as? Map<*, *> ?: return@forEachIndexed
@@ -394,6 +720,15 @@ class FastAiCommandPlanner(
                         val appRaw = StepExecutionPlanner.cleanAppNameQuery(item.str("app"))
                         if (appRaw.isEmpty()) return@forEachIndexed
                         val resolved = StepExecutionPlanner.resolveInstalledApp(appRaw, installedApps)
+                        if (installedApps.isNotEmpty() &&
+                            resolved == null &&
+                            !StepExecutionPlanner.isBuiltInAlwaysPresentTarget(appRaw) &&
+                            !hasPriorInstall() &&
+                            missingAppName == null
+                        ) {
+                            missingAppName = appRaw
+                            missingActionKind = "OPEN_APP"
+                        }
                         val label = resolved?.label ?: appRaw
                         val pkg = resolved?.packageName
                         activePkg = pkg
@@ -423,29 +758,108 @@ class FastAiCommandPlanner(
                         } else {
                             activePkg?.let { pkg -> InstalledAppInfo(activeLabel ?: pkg, pkg) }
                         }
-                        val label = resolved?.label ?: appRaw.ifBlank { activeLabel ?: "App" }
-                        val pkg = resolved?.packageName ?: activePkg
-                        val isBrowser = StepExecutionPlanner.isBrowserAppQueryOrPackage(pkg ?: label)
-                        activePkg = pkg
-                        activeLabel = label
+                        var label = resolved?.label ?: appRaw.ifBlank { activeLabel ?: "App" }
+                        var pkg = resolved?.packageName ?: activePkg
+                        var isBrowser = StepExecutionPlanner.isBrowserAppQueryOrPackage(pkg ?: label)
 
                         if (isBrowser) {
-                            val encoded = URLEncoder.encode(query, "UTF-8")
-                            built.add(
-                                ExecutionStep(
-                                    id = "ai_browser_search_$i",
-                                    index = built.size + 1,
-                                    title = "Search \"$query\" directly in $label",
-                                    actionKind = StepActionKind.OPEN_BROWSER_SEARCH_URL,
-                                    mode = StepExecutionMode.DIRECT,
-                                    detail = "Open search results directly (no blank tab)",
-                                    targetAppQuery = label,
-                                    targetPackage = pkg,
-                                    textPayload = query,
-                                    url = "https://www.google.com/search?q=$encoded",
+                            val domainInQuery = StepExecutionPlanner.matchUrlToNativeApp(query)
+                            val explicitBrowser = StepExecutionPlanner.isBrowserExplicitlyConfirmed(rawCommand)
+                            if (domainInQuery != null && !explicitBrowser) {
+                                val nativeResolved = StepExecutionPlanner.resolveInstalledApp(domainInQuery.appName, installedApps)
+                                    ?: domainInQuery.candidatePackages.firstNotNullOfOrNull {
+                                        StepExecutionPlanner.resolveInstalledApp(it, installedApps)
+                                    }
+                                if (nativeResolved != null) {
+                                    label = nativeResolved.label
+                                    pkg = nativeResolved.packageName
+                                    isBrowser = false
+                                    activePkg = pkg
+                                    activeLabel = label
+                                    if (!domainInQuery.extractedSearchQuery.isNullOrBlank()) {
+                                        built.add(
+                                            ExecutionStep(
+                                                id = "ai_in_app_search_$i",
+                                                index = built.size + 1,
+                                                title = "Search \"${domainInQuery.extractedSearchQuery}\" directly in $label",
+                                                actionKind = StepActionKind.IN_APP_SEARCH_INTENT,
+                                                mode = StepExecutionMode.DIRECT,
+                                                detail = "Redirected native app search",
+                                                targetAppQuery = label,
+                                                targetPackage = pkg,
+                                                textPayload = domainInQuery.extractedSearchQuery,
+                                            )
+                                        )
+                                    } else {
+                                        built.add(
+                                            ExecutionStep(
+                                                id = "ai_open_$i",
+                                                index = built.size + 1,
+                                                title = "Open $label",
+                                                actionKind = StepActionKind.OPEN_APP,
+                                                mode = StepExecutionMode.DIRECT,
+                                                detail = "Redirected native app launch",
+                                                targetAppQuery = label,
+                                                targetPackage = pkg,
+                                            )
+                                        )
+                                    }
+                                } else {
+                                    if (installedApps.isNotEmpty() && !hasPriorInstall() && missingAppName == null) {
+                                        missingAppName = domainInQuery.appName
+                                        missingActionKind = if (!domainInQuery.extractedSearchQuery.isNullOrBlank()) "SEARCH" else "OPEN_APP"
+                                        missingQuery = domainInQuery.extractedSearchQuery
+                                        missingUrl = query
+                                    }
+                                    val encoded = URLEncoder.encode(query, "UTF-8")
+                                    built.add(
+                                        ExecutionStep(
+                                            id = "ai_browser_search_$i",
+                                            index = built.size + 1,
+                                            title = "Search \"$query\" directly in $label",
+                                            actionKind = StepActionKind.OPEN_BROWSER_SEARCH_URL,
+                                            mode = StepExecutionMode.DIRECT,
+                                            detail = "Open search results directly (no blank tab)",
+                                            targetAppQuery = label,
+                                            targetPackage = pkg,
+                                            textPayload = query,
+                                            url = "https://www.google.com/search?q=$encoded",
+                                        )
+                                    )
+                                }
+                            } else {
+                                activePkg = pkg
+                                activeLabel = label
+                                val encoded = URLEncoder.encode(query, "UTF-8")
+                                built.add(
+                                    ExecutionStep(
+                                        id = "ai_browser_search_$i",
+                                        index = built.size + 1,
+                                        title = "Search \"$query\" directly in $label",
+                                        actionKind = StepActionKind.OPEN_BROWSER_SEARCH_URL,
+                                        mode = StepExecutionMode.DIRECT,
+                                        detail = "Open search results directly (no blank tab)",
+                                        targetAppQuery = label,
+                                        targetPackage = pkg,
+                                        textPayload = query,
+                                        url = "https://www.google.com/search?q=$encoded",
+                                    )
                                 )
-                            )
+                            }
                         } else {
+                            if (installedApps.isNotEmpty() &&
+                                appRaw.isNotEmpty() &&
+                                resolved == null &&
+                                !StepExecutionPlanner.isBuiltInAlwaysPresentTarget(appRaw) &&
+                                !hasPriorInstall() &&
+                                missingAppName == null
+                            ) {
+                                missingAppName = appRaw
+                                missingActionKind = "SEARCH"
+                                missingQuery = query
+                            }
+                            activePkg = pkg
+                            activeLabel = label
                             built.add(
                                 ExecutionStep(
                                     id = "ai_in_app_search_$i",
@@ -478,12 +892,28 @@ class FastAiCommandPlanner(
                         if (recipient.isEmpty()) return@forEachIndexed
                         val isSms = action == "sms_message"
                         val appLabel = if (isSms) "Messages" else "WhatsApp"
+                        val waResolved = if (!isSms) {
+                            StepExecutionPlanner.resolveInstalledApp("WhatsApp", installedApps)
+                        } else {
+                            null
+                        }
+                        if (!isSms &&
+                            installedApps.isNotEmpty() &&
+                            waResolved == null &&
+                            !hasPriorInstall() &&
+                            !StepExecutionPlanner.isBrowserExplicitlyConfirmed(rawCommand) &&
+                            missingAppName == null
+                        ) {
+                            missingAppName = "WhatsApp"
+                            missingActionKind = "WHATSAPP_MESSAGE"
+                            missingRecipient = recipient
+                            missingMessage = body
+                        }
                         val pkg = if (isSms) {
                             StepExecutionPlanner.resolveInstalledApp("Messages", installedApps)?.packageName
                                 ?: "com.google.android.apps.messaging"
                         } else {
-                            StepExecutionPlanner.resolveInstalledApp("WhatsApp", installedApps)?.packageName
-                                ?: "com.whatsapp"
+                            waResolved?.packageName ?: "com.whatsapp"
                         }
                         activePkg = pkg
                         activeLabel = appLabel
@@ -544,18 +974,93 @@ class FastAiCommandPlanner(
                         }
                         val appRaw = StepExecutionPlanner.cleanAppNameQuery(item.str("app"))
                         val resolved = StepExecutionPlanner.resolveInstalledApp(appRaw, installedApps)
-                        built.add(
-                            ExecutionStep(
-                                id = "ai_url_$i",
-                                index = built.size + 1,
-                                title = "Open $normalizedUrl",
-                                actionKind = StepActionKind.OPEN_URL,
-                                mode = StepExecutionMode.DIRECT,
-                                targetAppQuery = resolved?.label ?: appRaw.takeIf { it.isNotEmpty() },
-                                targetPackage = resolved?.packageName,
-                                url = normalizedUrl,
+                        val domainMatch = StepExecutionPlanner.matchUrlToNativeApp(normalizedUrl)
+                        val explicitBrowser = StepExecutionPlanner.isBrowserExplicitlyConfirmed(rawCommand) &&
+                            (appRaw.isEmpty() || StepExecutionPlanner.isBrowserAppQueryOrPackage(resolved?.packageName ?: appRaw))
+
+                        if (domainMatch != null && !explicitBrowser) {
+                            val nativeResolved = StepExecutionPlanner.resolveInstalledApp(domainMatch.appName, installedApps)
+                                ?: domainMatch.candidatePackages.firstNotNullOfOrNull {
+                                    StepExecutionPlanner.resolveInstalledApp(it, installedApps)
+                                }
+                            if (nativeResolved != null) {
+                                activePkg = nativeResolved.packageName
+                                activeLabel = nativeResolved.label
+                                if (!domainMatch.extractedSearchQuery.isNullOrBlank()) {
+                                    built.add(
+                                        ExecutionStep(
+                                            id = "ai_native_search_$i",
+                                            index = built.size + 1,
+                                            title = "Search \"${domainMatch.extractedSearchQuery}\" directly in ${nativeResolved.label}",
+                                            actionKind = StepActionKind.IN_APP_SEARCH_INTENT,
+                                            mode = StepExecutionMode.DIRECT,
+                                            detail = "Native app prioritized over browser URL",
+                                            targetAppQuery = nativeResolved.label,
+                                            targetPackage = nativeResolved.packageName,
+                                            textPayload = domainMatch.extractedSearchQuery,
+                                        )
+                                    )
+                                } else if (domainMatch.isHomeOrGenericUrl) {
+                                    built.add(
+                                        ExecutionStep(
+                                            id = "ai_native_open_$i",
+                                            index = built.size + 1,
+                                            title = "Open ${nativeResolved.label}",
+                                            actionKind = StepActionKind.OPEN_APP,
+                                            mode = StepExecutionMode.DIRECT,
+                                            detail = "Native app prioritized over browser URL",
+                                            targetAppQuery = nativeResolved.label,
+                                            targetPackage = nativeResolved.packageName,
+                                        )
+                                    )
+                                } else {
+                                    built.add(
+                                        ExecutionStep(
+                                            id = "ai_url_$i",
+                                            index = built.size + 1,
+                                            title = "Open in ${nativeResolved.label}",
+                                            actionKind = StepActionKind.OPEN_URL,
+                                            mode = StepExecutionMode.DIRECT,
+                                            targetAppQuery = nativeResolved.label,
+                                            targetPackage = nativeResolved.packageName,
+                                            url = normalizedUrl,
+                                        )
+                                    )
+                                }
+                            } else {
+                                if (installedApps.isNotEmpty() && !hasPriorInstall() && missingAppName == null) {
+                                    missingAppName = domainMatch.appName
+                                    missingActionKind = if (!domainMatch.extractedSearchQuery.isNullOrBlank()) "SEARCH" else "OPEN_URL"
+                                    missingQuery = domainMatch.extractedSearchQuery
+                                    missingUrl = normalizedUrl
+                                }
+                                built.add(
+                                    ExecutionStep(
+                                        id = "ai_url_$i",
+                                        index = built.size + 1,
+                                        title = "Open $normalizedUrl",
+                                        actionKind = StepActionKind.OPEN_URL,
+                                        mode = StepExecutionMode.DIRECT,
+                                        targetAppQuery = resolved?.label ?: appRaw.takeIf { it.isNotEmpty() },
+                                        targetPackage = resolved?.packageName,
+                                        url = normalizedUrl,
+                                    )
+                                )
+                            }
+                        } else {
+                            built.add(
+                                ExecutionStep(
+                                    id = "ai_url_$i",
+                                    index = built.size + 1,
+                                    title = "Open $normalizedUrl",
+                                    actionKind = StepActionKind.OPEN_URL,
+                                    mode = StepExecutionMode.DIRECT,
+                                    targetAppQuery = resolved?.label ?: appRaw.takeIf { it.isNotEmpty() },
+                                    targetPackage = resolved?.packageName,
+                                    url = normalizedUrl,
+                                )
                             )
-                        )
+                        }
                     }
 
                     "tap" -> {
@@ -834,6 +1339,23 @@ class FastAiCommandPlanner(
                     )
                     rawIdToFinalId[rawStepId] = firstAdded.id
                 }
+            }
+
+            if (missingAppName != null) {
+                return CommandClassification.NeedsClarification(
+                    question = StepExecutionPlanner.buildUnavailableAppClarificationQuestion(
+                        appName = missingAppName!!,
+                        actionKind = missingActionKind ?: "OPEN_APP",
+                        query = missingQuery,
+                    ),
+                    understoodGoal = obj.str("understood_goal").ifBlank { rawCommand },
+                    unavailableAppName = missingAppName,
+                    pendingActionKind = missingActionKind,
+                    pendingQuery = missingQuery,
+                    pendingRecipient = missingRecipient,
+                    pendingMessage = missingMessage,
+                    pendingUrl = missingUrl,
+                )
             }
 
             if (built.isEmpty()) return CommandClassification.NormalChat

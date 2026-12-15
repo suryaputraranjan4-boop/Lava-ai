@@ -18,6 +18,7 @@ import com.example.execution.LavaTimeScheduler
 import com.example.execution.NaturalTimeParser
 import com.example.execution.PlannedStepTask
 import com.example.execution.ScheduledTimeTask
+import com.example.execution.SemanticUiRole
 import com.example.execution.SingleStepExecutor
 import com.example.execution.StepActionKind
 import com.example.execution.StepExecutionEngine
@@ -25,6 +26,7 @@ import com.example.execution.StepExecutionMode
 import com.example.execution.StepExecutionPlanner
 import com.example.execution.StepOutcome
 import com.example.execution.TimeWaitMode
+import com.example.execution.UniversalSemanticClassifier
 import com.example.execution.WaitConditionSpec
 import com.example.execution.WaitOperationKind
 import com.example.execution.WaitingEnvironmentProbe
@@ -501,6 +503,7 @@ class DeviceCommandExecutor(
         }
 
         val targetQuery = HierarchicalTargetRecognizer.extractDirectTargetQuery(cleanGoal)
+        val expectedRole = inferExpectedSemanticRole(cleanGoal, targetQuery)
         val (beforeSnap, initialAccessibilityNodes) = accessibility?.collectVisibleElementSnapshots(geometry)
             ?: (null to emptyList())
         val initialPkg = beforeSnap?.activePackage.orEmpty()
@@ -530,26 +533,20 @@ class DeviceCommandExecutor(
 
             if (!skipLocalLevelsForRecovery && targetQuery != null) {
                 recognitionCache.get(initialPkg, initialDigest, targetQuery)?.let { cached ->
-                    Log.i(RECOGNITION_TAG, "ShortLivedRecognitionCache hit for \"$targetQuery\" (${cached.resolvedLevel})")
+                    Log.i(RECOGNITION_TAG, "ShortLivedRecognitionCache hit for target query (${cached.resolvedLevel})")
                     return@run cached
                 }
 
-                // Acquire ONE shared MediaProjection frame (if Screen Sharing is active) so
-                // Accessibility, UI Memory, OpenCV, and OCR run in PARALLEL on the same frameVersion.
-                val obs = ensureFreshObservation(forceNew = false)
-                val sharedFrame = obs.frame
-                val frameVersion = sharedFrame?.frameVersion ?: 0L
-                val activePkg = obs.foregroundPackage.takeIf { it.isNotBlank() && it != "unknown" } ?: initialPkg
-                val activeContext = obs.screenContext.takeIf { it.isNotBlank() && it != "unknown" } ?: initialScreenContext.orEmpty()
-
-                val rankedSelectors: List<LearnedUiSelector> = if (memoryStore != null && activePkg.isNotBlank()) {
+                val initialContextStr = initialScreenContext.orEmpty()
+                val initialSelectors: List<LearnedUiSelector> = if (memoryStore != null && initialPkg.isNotBlank()) {
                     withContext(Dispatchers.IO) {
                         runCatching {
                             memoryStore.findRankedSelectorsForTarget(
-                                appPackage = activePkg,
+                                appPackage = initialPkg,
                                 targetQuery = targetQuery,
-                                screenContext = activeContext,
-                                isSearchIntent = AccessibilityUiMatcher.isSearchTargetQuery(targetQuery),
+                                screenContext = initialContextStr,
+                                isSearchIntent = expectedRole == SemanticUiRole.SEARCH_INPUT ||
+                                    AccessibilityUiMatcher.isSearchTargetQuery(targetQuery),
                                 includeStale = false,
                             )
                         }.getOrDefault(emptyList())
@@ -558,20 +555,25 @@ class DeviceCommandExecutor(
                     emptyList()
                 }
 
-                val fusionResolution = PerceptionFusionEngine.resolveTargetParallel(
+                var sharedFrame: CapturedScreenFrame? = null
+                var activePkg = initialPkg
+                var activeContext = initialContextStr
+                var rankedSelectors = initialSelectors
+
+                val fusionResolution = PerceptionFusionEngine.resolveTargetAdaptive(
                     targetQuery = targetQuery,
-                    frameVersion = frameVersion,
-                    foregroundPackage = activePkg,
-                    screenContext = activeContext,
+                    expectedRole = expectedRole,
+                    foregroundPackage = initialPkg,
+                    screenContext = initialContextStr,
                     screenDigest = initialDigest,
                     geometry = geometry,
-                    accessibilityProvider = {
+                    accessibilityProvider = { frameVer ->
                         val t0 = System.nanoTime()
                         if (accessibility == null) {
                             SourceObservationBatch(
                                 source = PerceptionSource.ACCESSIBILITY,
                                 status = ObservationStatus.UNSUPPORTED,
-                                frameVersion = frameVersion,
+                                frameVersion = frameVer,
                                 detail = "Accessibility service inactive.",
                             )
                         } else {
@@ -582,18 +584,18 @@ class DeviceCommandExecutor(
                             }
                             PerceptionFusionMerger.fromAccessibilitySnapshots(
                                 snapshots = nodes,
-                                frameVersion = frameVersion,
+                                frameVersion = frameVer,
                                 elapsedMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(0L),
                             )
                         }
                     },
-                    uiMemoryProvider = {
+                    uiMemoryProvider = { frameVer ->
                         val t0 = System.nanoTime()
                         if (memoryStore == null || activePkg.isBlank()) {
                             SourceObservationBatch(
                                 source = PerceptionSource.UI_MEMORY,
                                 status = ObservationStatus.UNSUPPORTED,
-                                frameVersion = frameVersion,
+                                frameVersion = frameVer,
                                 detail = "UI Memory unavailable.",
                             )
                         } else {
@@ -602,25 +604,49 @@ class DeviceCommandExecutor(
                                 liveAccessibilityNodes = initialAccessibilityNodes,
                                 foregroundPackage = activePkg,
                                 geometry = geometry,
-                                frameVersion = frameVersion,
+                                frameVersion = frameVer,
+                                screenContext = activeContext,
+                                expectedRole = expectedRole,
                                 elapsedMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(0L),
                             )
                         }
                     },
-                    openCvProvider = {
+                    acquireFrameVersion = {
+                        val obs = ensureFreshObservation(forceNew = false)
+                        sharedFrame = obs.frame
+                        obs.foregroundPackage.takeIf { it.isNotBlank() && it != "unknown" }?.let { activePkg = it }
+                        obs.screenContext.takeIf { it.isNotBlank() && it != "unknown" }?.let { activeContext = it }
+                        if (activePkg != initialPkg && memoryStore != null && activePkg.isNotBlank()) {
+                            rankedSelectors = withContext(Dispatchers.IO) {
+                                runCatching {
+                                    memoryStore.findRankedSelectorsForTarget(
+                                        appPackage = activePkg,
+                                        targetQuery = targetQuery,
+                                        screenContext = activeContext,
+                                        isSearchIntent = expectedRole == SemanticUiRole.SEARCH_INPUT ||
+                                            AccessibilityUiMatcher.isSearchTargetQuery(targetQuery),
+                                        includeStale = false,
+                                    )
+                                }.getOrDefault(emptyList())
+                            }
+                        }
+                        sharedFrame?.frameVersion ?: 0L
+                    },
+                    openCvProvider = { frameVer ->
+                        val frame = sharedFrame
                         val visualSelectors = rankedSelectors.filter { !it.visualRefFileId.isNullOrBlank() }
-                        if (sharedFrame == null || memoryStore == null || visualSelectors.isEmpty()) {
+                        if (frame == null || memoryStore == null || visualSelectors.isEmpty()) {
                             SourceObservationBatch(
                                 source = PerceptionSource.OPENCV,
-                                status = if (sharedFrame == null) ObservationStatus.UNSUPPORTED else ObservationStatus.NOT_DETECTED,
-                                frameVersion = frameVersion,
-                                detail = if (sharedFrame == null) "No shared frame for OpenCV." else "No visual crops.",
+                                status = if (frame == null) ObservationStatus.UNSUPPORTED else ObservationStatus.NOT_DETECTED,
+                                frameVersion = frameVer,
+                                detail = if (frame == null) "No shared frame for OpenCV." else "No visual crops.",
                             )
                         } else {
                             withContext(Dispatchers.Default) {
                                 OpenCvUiMatcher.matchSelectorsToObservations(
-                                    screenBitmap = sharedFrame.bitmap,
-                                    frameVersion = frameVersion,
+                                    screenBitmap = frame.bitmap,
+                                    frameVersion = frameVer,
                                     selectors = visualSelectors,
                                     referenceFileProvider = { refId -> memoryStore.getVisualReferenceFile(refId) },
                                     foregroundPackage = activePkg,
@@ -629,18 +655,19 @@ class DeviceCommandExecutor(
                             }
                         }
                     },
-                    ocrProvider = {
-                        if (skipOcrForRecovery || sharedFrame == null) {
+                    ocrProvider = { frameVer ->
+                        val frame = sharedFrame
+                        if (skipOcrForRecovery || frame == null) {
                             SourceObservationBatch(
                                 source = PerceptionSource.OCR,
                                 status = ObservationStatus.UNSUPPORTED,
-                                frameVersion = frameVersion,
+                                frameVersion = frameVer,
                                 detail = "OCR skipped or no shared frame.",
                             )
                         } else {
                             ScreenOcrRecognizer.extractScreenObservations(
-                                bitmap = sharedFrame.bitmap,
-                                frameVersion = frameVersion,
+                                bitmap = frame.bitmap,
+                                frameVersion = frameVer,
                                 geometry = geometry,
                             )
                         }
@@ -650,59 +677,72 @@ class DeviceCommandExecutor(
                 collectedStaleIds = fusionResolution.unifiedState.staleSelectorIds
                 Log.i(
                     RECOGNITION_TAG,
-                    "ParallelFusion v$frameVersion: resolved=${fusionResolution.resolved} | ${fusionResolution.unifiedState.diagnosticsSummary}",
+                    "AdaptiveFusion resolved=${fusionResolution.resolved} early=${fusionResolution.earlyExitedAtSource} " +
+                        "latencies=${fusionResolution.stageLatenciesMs} lateIgnored=${fusionResolution.lateResultsIgnoredCount}",
                 )
 
                 val winner = fusionResolution.element
                 if (fusionResolution.resolved && winner != null && !fusionResolution.needsGeminiVisionFallback) {
-                    // Bind live AccessibilityNodeInfo for native click when Accessibility corroborated this target.
-                    if (accessibility != null && PerceptionSource.ACCESSIBILITY in winner.sources) {
-                        val refined = accessibility.resolvePreciseTargetPoint(
+                    // Enforce semantic UI role compatibility before accepting any local target.
+                    if (!UniversalSemanticClassifier.isCandidateCompatibleWithTarget(
+                            expectedRole = expectedRole,
+                            candidateRole = winner.semanticRole,
+                            candidateLabel = winner.displayLabel,
+                            candidateResourceId = winner.resourceId,
+                        )
+                    ) {
+                        localFailureContext = "Rejected semantic role mismatch (${winner.semanticRole} != $expectedRole)."
+                    } else {
+                        // Bind live AccessibilityNodeInfo for native click when Accessibility corroborated this target.
+                        if (accessibility != null && PerceptionSource.ACCESSIBILITY in winner.sources) {
+                            val refined = accessibility.resolvePreciseTargetPoint(
+                                pixelX = winner.pixelX,
+                                pixelY = winner.pixelY,
+                                targetLabel = winner.displayLabel ?: targetQuery,
+                                geometry = geometry,
+                                learnedSelectors = rankedSelectors,
+                                visualBoxBounds = winner.bounds.toAndroidRect(),
+                            )
+                            if (!refined.isAmbiguous && refined.matchedNode != null) {
+                                resolvedLiveNode = refined.matchedNode
+                            }
+                        }
+
+                        val resolvedLevel = when {
+                            winner.sources.size >= 2 -> RecognitionLevel.LEVEL_FUSED_PARALLEL
+                            winner.primarySource == PerceptionSource.ACCESSIBILITY -> RecognitionLevel.LEVEL_1_ACCESSIBILITY
+                            winner.primarySource == PerceptionSource.UI_MEMORY -> RecognitionLevel.LEVEL_2_UI_MEMORY
+                            winner.primarySource == PerceptionSource.OPENCV -> RecognitionLevel.LEVEL_3_LOCAL_OPENCV
+                            winner.primarySource == PerceptionSource.OCR -> RecognitionLevel.LEVEL_3_5_SCREEN_OCR
+                            else -> RecognitionLevel.LEVEL_FUSED_PARALLEL
+                        }
+
+                        val fusedOutcome = HierarchicalRecognitionOutcome(
+                            verified = true,
+                            resolvedLevel = resolvedLevel,
                             pixelX = winner.pixelX,
                             pixelY = winner.pixelY,
-                            targetLabel = winner.displayLabel ?: targetQuery,
-                            geometry = geometry,
-                            learnedSelectors = rankedSelectors,
-                            visualBoxBounds = winner.bounds.toAndroidRect(),
+                            bounds = winner.bounds,
+                            matchedLabel = winner.displayLabel ?: targetQuery,
+                            viewIdResourceName = winner.resourceId,
+                            className = winner.className,
+                            hintText = winner.hintText,
+                            isSearchControl = expectedRole == SemanticUiRole.SEARCH_INPUT ||
+                                AccessibilityUiMatcher.isSearchTargetQuery(winner.displayLabel ?: targetQuery),
+                            canPerformNativeClick = winner.canNativeClick,
+                            matchedSelectorId = winner.matchedSelectorId,
+                            staleSelectorIds = collectedStaleIds,
+                            confidence = winner.reliabilityScore,
+                            reason = fusionResolution.reason,
+                            semanticRole = winner.semanticRole,
                         )
-                        if (!refined.isAmbiguous && refined.matchedNode != null) {
-                            resolvedLiveNode = refined.matchedNode
-                        }
+                        recognitionCache.put(activePkg, initialDigest, targetQuery, fusedOutcome)
+                        return@run fusedOutcome
                     }
-
-                    val resolvedLevel = when {
-                        winner.sources.size >= 2 -> RecognitionLevel.LEVEL_FUSED_PARALLEL
-                        winner.primarySource == PerceptionSource.ACCESSIBILITY -> RecognitionLevel.LEVEL_1_ACCESSIBILITY
-                        winner.primarySource == PerceptionSource.UI_MEMORY -> RecognitionLevel.LEVEL_2_UI_MEMORY
-                        winner.primarySource == PerceptionSource.OPENCV -> RecognitionLevel.LEVEL_3_LOCAL_OPENCV
-                        winner.primarySource == PerceptionSource.OCR -> RecognitionLevel.LEVEL_3_5_SCREEN_OCR
-                        else -> RecognitionLevel.LEVEL_FUSED_PARALLEL
-                    }
-
-                    val fusedOutcome = HierarchicalRecognitionOutcome(
-                        verified = true,
-                        resolvedLevel = resolvedLevel,
-                        pixelX = winner.pixelX,
-                        pixelY = winner.pixelY,
-                        bounds = winner.bounds,
-                        matchedLabel = winner.displayLabel ?: targetQuery,
-                        viewIdResourceName = winner.resourceId,
-                        className = winner.className,
-                        hintText = winner.hintText,
-                        isSearchControl = AccessibilityUiMatcher.isSearchTargetQuery(winner.displayLabel ?: targetQuery),
-                        canPerformNativeClick = winner.canNativeClick,
-                        matchedSelectorId = winner.matchedSelectorId,
-                        staleSelectorIds = collectedStaleIds,
-                        confidence = winner.reliabilityScore,
-                        reason = fusionResolution.reason,
-                        semanticRole = winner.semanticRole,
-                    )
-                    recognitionCache.put(activePkg, initialDigest, targetQuery, fusedOutcome)
-                    return@run fusedOutcome
                 }
 
-                // If ambiguous AND screen sharing is unavailable for Gemini 3.1 Pro disambiguation, stop safely.
-                if (fusionResolution.isAmbiguous && sharedFrame == null) {
+                // If ambiguous AND screen sharing is unavailable for Gemini Vision disambiguation, stop safely.
+                if (fusionResolution.isAmbiguous && sharedFrame == null && !screenCaptureManager.isSharing.value) {
                     return@run HierarchicalRecognitionOutcome(
                         verified = false,
                         resolvedLevel = RecognitionLevel.NONE,
@@ -712,10 +752,12 @@ class DeviceCommandExecutor(
                     )
                 }
 
-                localFailureContext = fusionResolution.reason
+                if (localFailureContext.isBlank()) {
+                    localFailureContext = fusionResolution.reason
+                }
             }
 
-            // Gemini 3.1 Pro Visual Fallback — invoked ONLY when parallel local Perception Fusion
+            // Gemini Vision Fallback — invoked ONLY when adaptive local Perception Fusion
             // could not confidently resolve the target, detected a conflict, or required full-screen reasoning.
             val obs = ensureFreshObservation()
             if (obs.frame == null) {
@@ -723,7 +765,7 @@ class DeviceCommandExecutor(
                     verified = false,
                     resolvedLevel = RecognitionLevel.NONE,
                     staleSelectorIds = collectedStaleIds,
-                    reason = "No live screen frame available for Gemini 3.1 Pro fallback. Enable Screen Sharing first.",
+                    reason = "No live screen frame available for Gemini Vision fallback. Enable Screen Sharing first.",
                 )
             }
             val learnedHints = if (obs.foregroundPackage != "unknown" && memoryStore != null) {
@@ -745,6 +787,7 @@ class DeviceCommandExecutor(
                 userGoal = cleanGoal,
                 learnedHintsSummary = learnedHints,
                 localFailureContext = fullContext,
+                expectedRole = expectedRole,
             )
 
             if (visualAction == null || !understanding.targetFound) {
@@ -764,6 +807,7 @@ class DeviceCommandExecutor(
                     reason = understanding.description,
                     geminiAction = visualAction,
                     geminiDescription = understanding.description,
+                    semanticRole = visualAction.semanticRole,
                 )
             }
         }
@@ -892,11 +936,27 @@ class DeviceCommandExecutor(
             status = CommandExecutionStatus.FAILED,
             message = "Visual fallback returned no executable action.",
         )
-        val result = dispatchKavyaVisualAction(action, outcome.geminiDescription, knownApps)
+        val result = dispatchKavyaVisualAction(action, outcome.geminiDescription, knownApps, expectedRole)
         if (result.status == CommandExecutionStatus.EXECUTED) {
             recognitionCache.invalidate()
         }
         return result
+    }
+
+    private fun inferExpectedSemanticRole(cleanGoal: String, targetQuery: String?): SemanticUiRole {
+        val text = listOfNotNull(cleanGoal, targetQuery).joinToString(" ").lowercase(Locale.US)
+        if (text.isBlank()) return SemanticUiRole.UNKNOWN
+        return when {
+            UniversalSemanticClassifier.isVoiceOrMicLabel(text) -> SemanticUiRole.VOICE_INPUT
+            Regex("""\b(?:url|address\s+bar|website|web\s+address|omnibox)\b""").containsMatchIn(text) -> SemanticUiRole.ADDRESS_INPUT
+            Regex("""\b(?:search|find|lookup|query|dhoondh|dhundh)\b""").containsMatchIn(text) &&
+                !Regex("""\b(?:send\s+button|play\s+button|first\s+video|result)\b""").containsMatchIn(text) -> SemanticUiRole.SEARCH_INPUT
+            Regex("""\b(?:message\s+box|composer|chat\s+input|type\s+a\s+message|reply\s+box)\b""").containsMatchIn(text) -> SemanticUiRole.MESSAGE_COMPOSER
+            Regex("""\b(?:send\s+button|tap\s+send|press\s+send)\b""").containsMatchIn(text) -> SemanticUiRole.SEND_BUTTON
+            Regex("""\b(?:back\s+button|navigate\s+up|go\s+back)\b""").containsMatchIn(text) -> SemanticUiRole.BACK_BUTTON
+            Regex("""\b(?:menu|more\s+options|overflow|drawer)\b""").containsMatchIn(text) -> SemanticUiRole.MENU
+            else -> SemanticUiRole.UNKNOWN
+        }
     }
 
     private suspend fun executeVerifiedLocalTarget(
@@ -1125,7 +1185,20 @@ class DeviceCommandExecutor(
         action: KavyaVisualAction,
         screenSummary: String,
         knownApps: List<InstalledAppInfo>,
+        expectedRole: SemanticUiRole = SemanticUiRole.UNKNOWN,
     ): CommandExecutionResult {
+        if (!UniversalSemanticClassifier.isCandidateCompatibleWithTarget(
+                expectedRole = expectedRole,
+                candidateRole = action.semanticRole,
+                candidateLabel = action.target,
+            )
+        ) {
+            return CommandExecutionResult(
+                commandName = "VISUAL_INTERACT",
+                status = CommandExecutionStatus.FAILED,
+                message = "Rejected incompatible visual control '${action.target}' (role=${action.semanticRole}, expected=$expectedRole).",
+            )
+        }
         val boxList = action.boundingBox?.let { listOf(it.yMin, it.xMin, it.yMax, it.xMax) }
         val resolvedPoint = action.resolveNormalizedPoint()
 
@@ -1723,6 +1796,8 @@ class DeviceCommandExecutor(
     ): CommandExecutionResult {
         val resolved = appResolver.findByPackageOrName(command.packageName, knownApps)
             ?: command.appLabel?.let { appResolver.findByPackageOrName(it, knownApps) }
+            ?: StepExecutionPlanner.matchUrlToNativeApp(command.appLabel ?: command.packageName)?.candidatePackages
+                ?.firstNotNullOfOrNull { appResolver.resolvePackageDirect(it) }
 
         val targetPackage = resolved?.packageName ?: command.packageName
         val launchIntent = context.packageManager.getLaunchIntentForPackage(targetPackage)
@@ -2315,25 +2390,57 @@ class DeviceCommandExecutor(
     suspend fun executeOpenUrlDirect(
         url: String,
         targetPackage: String?,
+        allowBrowserForNativeDomain: Boolean = false,
     ): Pair<Boolean, String> {
+        val domainMatch = StepExecutionPlanner.matchUrlToNativeApp(url)
+        val installedNativePkg = if (!allowBrowserForNativeDomain && domainMatch != null) {
+            domainMatch.candidatePackages.firstOrNull { appResolver.isPackageInstalled(it) }
+                ?: appResolver.findByPackageOrName(domainMatch.appName, emptyList())?.packageName
+        } else {
+            null
+        }
+        if (installedNativePkg != null) {
+            if (!domainMatch?.extractedSearchQuery.isNullOrBlank()) {
+                val (ok, msg) = tryNativeInAppSearchIntent(domainMatch!!.extractedSearchQuery!!, installedNativePkg)
+                if (ok) return true to msg
+            }
+            if (domainMatch?.isHomeOrGenericUrl == true) {
+                val launchIntent = context.packageManager.getLaunchIntentForPackage(installedNativePkg)?.apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                if (launchIntent != null) {
+                    val launched = runCatching {
+                        context.startActivity(launchIntent)
+                        true
+                    }.getOrDefault(false)
+                    if (launched) {
+                        val geometry = PrecisionCoordinateMapper.currentDisplayGeometry(context)
+                        val accessibility = LavaAccessibilityService.activeService
+                        waitForForegroundPackage(installedNativePkg, accessibility, geometry, maxWaitMs = 3400L)
+                        return true to "Opened ${domainMatch.appName} directly instead of browser."
+                    }
+                }
+            }
+        }
+        val effectiveTargetPkg = installedNativePkg ?: targetPackage
         val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return false to "Malformed URL: $url"
         val viewIntent = Intent(Intent.ACTION_VIEW, uri).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             putExtra(android.provider.Browser.EXTRA_APPLICATION_ID, context.packageName)
-            if (!targetPackage.isNullOrBlank()) {
-                setPackage(targetPackage)
+            if (!effectiveTargetPkg.isNullOrBlank()) {
+                setPackage(effectiveTargetPkg)
             }
         }
         val resolved = viewIntent.resolveActivity(context.packageManager)
-        if (resolved == null || (!targetPackage.isNullOrBlank() && resolved.packageName != targetPackage)) {
-            return false to "No handler resolved for $url${targetPackage?.let { " in $it" }.orEmpty()}."
+        if (resolved == null || (!effectiveTargetPkg.isNullOrBlank() && resolved.packageName != effectiveTargetPkg)) {
+            return false to "No handler resolved for $url${effectiveTargetPkg?.let { " in $it" }.orEmpty()}."
         }
         val geometry = PrecisionCoordinateMapper.currentDisplayGeometry(context)
         val accessibility = LavaAccessibilityService.activeService
         val beforeSnap = accessibility?.captureScreenStateSnapshot(geometry)
         return try {
             context.startActivity(viewIntent)
-            val verifiedPkg = targetPackage ?: resolved.packageName
+            val verifiedPkg = effectiveTargetPkg ?: resolved.packageName
             waitForScreenTransition(
                 beforeSnap = beforeSnap,
                 expectedPackage = verifiedPkg,
@@ -2341,7 +2448,7 @@ class DeviceCommandExecutor(
                 geometry = geometry,
                 maxWaitMs = 3400L,
             )
-            true to "Opened $url directly${targetPackage?.let { " in $it" }.orEmpty()}."
+            true to "Opened $url directly${effectiveTargetPkg?.let { " in $it" }.orEmpty()}."
         } catch (e: Exception) {
             false to "Unable to open URL: ${e.localizedMessage ?: "unknown"}"
         }
@@ -2418,8 +2525,19 @@ class DeviceCommandExecutor(
                         val comm = communicationController
                         val recipient = step.recipient.orEmpty()
                         val msg = step.textPayload.orEmpty()
-                        val waPkg = step.targetPackage ?: "com.whatsapp"
-                        val directRes = comm?.prepareWhatsAppMessage(recipient, msg)
+                        val explicitBrowserFallback = StepExecutionPlanner.isBrowserAppQueryOrPackage(
+                            step.targetPackage ?: step.targetAppQuery
+                        )
+                        val installedWaPkg = comm?.installedWhatsAppPackage()
+                            ?: listOf("com.whatsapp", "com.whatsapp.w4b").firstOrNull { pkg ->
+                                knownApps.any { it.packageName == pkg } || appResolver.isPackageInstalled(pkg)
+                            }
+                        val waPkg = installedWaPkg ?: "com.whatsapp"
+                        val directRes = comm?.prepareWhatsAppMessage(
+                            recipient = recipient,
+                            message = msg,
+                            allowBrowserFallback = explicitBrowserFallback,
+                        )
                         if (directRes != null && directRes.success) {
                             if (!directRes.requiresManualSendStep) {
                                 // Sent immediately via Notification RemoteInput!
@@ -2446,6 +2564,12 @@ class DeviceCommandExecutor(
                                     modeUsed = StepExecutionMode.DIRECT,
                                 )
                             }
+                        } else if (installedWaPkg == null && !explicitBrowserFallback) {
+                            StepOutcome(
+                                success = false,
+                                detail = directRes?.message ?: "WhatsApp is not installed on this device.",
+                                modeUsed = StepExecutionMode.DIRECT,
+                            )
                         } else {
                             // Direct contact lookup unavailable -> dynamically expand real in-app steps!
                             val expanded = listOf(
@@ -2590,8 +2714,21 @@ class DeviceCommandExecutor(
                             step.targetPackage ?: step.targetAppQuery,
                             knownApps,
                         )
+                            ?: appResolver.findByPackageOrName(step.targetPackage ?: step.targetAppQuery.orEmpty(), knownApps)
+                            ?: StepExecutionPlanner.matchUrlToNativeApp(step.targetAppQuery ?: step.targetPackage)
+                                ?.candidatePackages?.firstNotNullOfOrNull { appResolver.resolvePackageDirect(it) }
                         val resolvedPkg = resolvedApp?.packageName
-                            ?: step.targetPackage?.takeIf { it.contains('.') }.orEmpty()
+                            ?: step.targetPackage?.takeIf { it.contains('.') && appResolver.isPackageInstalled(it) }.orEmpty()
+
+                        if (resolvedPkg.isBlank() &&
+                            !StepExecutionPlanner.isBuiltInAlwaysPresentTarget(step.targetAppQuery)
+                        ) {
+                            return@ContextualStepExecutor StepOutcome(
+                                success = false,
+                                detail = "${step.targetAppQuery ?: "Target app"} is not installed on this device.",
+                                modeUsed = StepExecutionMode.DIRECT,
+                            )
+                        }
 
                         // 1. Shortest 1-step path: fire native package-scoped search deep link / ACTION_SEARCH IMMEDIATELY!
                         //    (Never opens Chrome for a native app; skips opening app home screen completely!)
@@ -2640,7 +2777,12 @@ class DeviceCommandExecutor(
                     StepActionKind.OPEN_BROWSER_SEARCH_URL, StepActionKind.OPEN_URL -> {
                         val resolvedPkg = step.targetPackage?.takeIf { it.contains('.') }
                             ?: StepExecutionPlanner.resolveInstalledApp(step.targetAppQuery, knownApps)?.packageName
-                        val (ok, msg) = executeOpenUrlDirect(step.url.orEmpty(), resolvedPkg)
+                        val allowBrowserForNative = StepExecutionPlanner.isBrowserAppQueryOrPackage(resolvedPkg ?: step.targetAppQuery)
+                        val (ok, msg) = executeOpenUrlDirect(
+                            url = step.url.orEmpty(),
+                            targetPackage = resolvedPkg,
+                            allowBrowserForNativeDomain = allowBrowserForNative,
+                        )
                         StepOutcome(ok, msg, StepExecutionMode.DIRECT)
                     }
 

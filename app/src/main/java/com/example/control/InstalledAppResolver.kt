@@ -40,6 +40,28 @@ class InstalledAppResolver(private val context: Context) {
             .sortedBy { it.label.lowercase() }
     }
 
+    fun isPackageInstalled(packageName: String): Boolean {
+        val pkg = packageName.trim()
+        if (pkg.isEmpty()) return false
+        return runCatching {
+            val pm = context.packageManager
+            pm.getLaunchIntentForPackage(pkg) != null || pm.getPackageInfo(pkg, 0) != null
+        }.getOrDefault(false)
+    }
+
+    fun resolvePackageDirect(packageName: String): InstalledAppInfo? {
+        val pkg = packageName.trim()
+        if (pkg.isEmpty()) return null
+        val pm = context.packageManager
+        val launchable = pm.getLaunchIntentForPackage(pkg) != null
+        if (!launchable) return null
+        val label = runCatching {
+            val info = pm.getApplicationInfo(pkg, 0)
+            pm.getApplicationLabel(info)?.toString()?.trim().orEmpty()
+        }.getOrDefault("").ifEmpty { pkg }
+        return InstalledAppInfo(label = label, packageName = pkg)
+    }
+
     fun findByPackageOrName(query: String, cachedApps: List<InstalledAppInfo>): InstalledAppInfo? {
         val normalized = query.trim().lowercase()
         if (normalized.isEmpty()) return null
@@ -49,5 +71,6 @@ class InstalledAppResolver(private val context: Context) {
             ?: apps.firstOrNull { it.label.equals(normalized, ignoreCase = true) }
             ?: apps.firstOrNull { it.label.lowercase().contains(normalized) }
             ?: apps.firstOrNull { normalized.contains(it.label.lowercase()) && it.label.length >= 3 }
+            ?: query.trim().takeIf { it.contains('.') }?.let { resolvePackageDirect(it) }
     }
 }

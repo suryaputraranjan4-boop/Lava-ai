@@ -5,7 +5,12 @@ import android.util.Base64
 import android.util.Log
 import com.example.control.LavaAccessibilityService
 import com.example.control.ScreenUiSnapshot
+import com.example.execution.GeminiErrorCategory
+import com.example.execution.GeminiHttpOutcome
+import com.example.execution.GeminiModelRegistry
+import com.example.execution.ModelFallbackTrace
 import com.example.execution.SemanticUiRole
+import com.example.execution.UniversalSemanticClassifier
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.firstOrNull
@@ -18,7 +23,6 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
@@ -28,7 +32,6 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 
 private const val VISION_TAG = "KavyaVisionEngine"
-private const val GEMINI_REST_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 private const val MEAN_DIFF_CHANGE_THRESHOLD = 3.2f
 private const val LOCAL_PATCH_DIFF_THRESHOLD = 5.0f
 private const val MAX_FRESH_FRAME_AGE_MS = 1800L
@@ -950,45 +953,39 @@ class KavyaVisionInteractionEngine(
             .build()
     }
 
+    @Volatile
+    var lastVisionFallbackTrace: ModelFallbackTrace = ModelFallbackTrace()
+        private set
+
+    private val visionCacheLock = Any()
+    private var lastCachedGoal: String? = null
+    private var lastCachedPkg: String? = null
+    private var lastCachedDigest: Int = 0
+    private var lastCachedAtMs: Long = 0L
+    private var lastCachedResult: Pair<KavyaScreenUnderstanding, KavyaVisualAction?>? = null
+
     companion object {
         /**
-         * Screen Vision fallback uses Gemini 3.1 Pro ONLY — invoked strictly as fallback
-         * when local Parallel Perception Fusion (Accessibility + UI Memory + OpenCV + OCR)
-         * cannot resolve a screen target confidently or detects an unresolved conflict.
+         * Screen Vision fallback uses the shared [GeminiModelRegistry.VISION_ALLOWLIST]
+         * invoked ONLY when adaptive local Perception Fusion (Accessibility + UI Memory +
+         * OpenCV + OCR) cannot resolve a target confidently or detects a conflict/ambiguity.
          */
-        const val SCREEN_VISION_MODEL = "gemini-3.1-pro-preview"
+        val SCREEN_VISION_MODEL: String get() = GeminiModelRegistry.VISION_ALLOWLIST.first()
 
-        val VISION_FALLBACK_MODELS = listOf(SCREEN_VISION_MODEL)
+        val VISION_FALLBACK_MODELS: List<String> get() = GeminiModelRegistry.VISION_ALLOWLIST
 
-        private const val BUSY_503_COOLDOWN_MS = 45_000L
-        private const val BUSY_429_COOLDOWN_MS = 60_000L
-        private const val TIMEOUT_COOLDOWN_MS = 25_000L
+        fun markModelBusy(modelId: String, cooldownMs: Long, nowMs: Long = System.currentTimeMillis()) =
+            GeminiModelRegistry.markModelBusy(modelId, cooldownMs, nowMs)
 
-        private val busyModelUntilMs = ConcurrentHashMap<String, Long>()
+        fun clearBusyCooldowns() = GeminiModelRegistry.clearDiscoveryAndCooldowns()
 
-        fun markModelBusy(modelId: String, cooldownMs: Long, nowMs: Long = System.currentTimeMillis()) {
-            busyModelUntilMs[modelId] = nowMs + cooldownMs.coerceIn(5_000L, 180_000L)
-        }
-
-        fun clearBusyCooldowns() {
-            busyModelUntilMs.clear()
-        }
-
-        fun isModelInCooldown(modelId: String, nowMs: Long = System.currentTimeMillis()): Boolean {
-            return (busyModelUntilMs[modelId] ?: 0L) > nowMs
-        }
+        fun isModelInCooldown(modelId: String, nowMs: Long = System.currentTimeMillis()): Boolean =
+            GeminiModelRegistry.isModelInCooldown(modelId, nowMs)
 
         fun orderModelsAvoidingBusy(
             models: List<String>,
             nowMs: Long = System.currentTimeMillis(),
-        ): List<String> {
-            val ready = models.filter { (busyModelUntilMs[it] ?: 0L) <= nowMs }
-            return if (ready.isNotEmpty()) {
-                ready
-            } else {
-                models.sortedBy { busyModelUntilMs[it] ?: 0L }
-            }
-        }
+        ): List<String> = GeminiModelRegistry.getVerifiedCandidateModels(models, nowMs)
     }
 
     /**
@@ -1042,16 +1039,17 @@ class KavyaVisionInteractionEngine(
     }
 
     /**
-     * Runs Gemini 3.1 Pro screenshot-based visual fallback to determine the next structured
-     * action in normalized 0.0..1.0 coordinates for [userGoal].
-     * Invoked ONLY when parallel local Perception Fusion (Accessibility + UI Memory + OpenCV + OCR)
-     * cannot confidently resolve the target or reports an unresolved conflict/ambiguity.
+     * Runs Gemini Vision fallback using [GeminiModelRegistry] verified models to determine the next
+     * structured action in normalized 0.0..1.0 coordinates for [userGoal].
+     * Reuses cached decision when visual frame is unchanged, enforces local semantic role validation,
+     * and stops immediately on fatal `401`/`403` errors while cleanly failing over `429`/`5xx`/`404`.
      */
     suspend fun analyzeFreshScreenForGoal(
         observation: KavyaObservedScreen,
         userGoal: String,
         learnedHintsSummary: String = "",
         localFailureContext: String = "",
+        expectedRole: SemanticUiRole = SemanticUiRole.UNKNOWN,
     ): Pair<KavyaScreenUnderstanding, KavyaVisualAction?> = withContext(Dispatchers.IO) {
         val apiKey = apiKeyProvider()?.trim().orEmpty()
         if (apiKey.isEmpty()) {
@@ -1071,6 +1069,24 @@ class KavyaVisionInteractionEngine(
             ) to null
         }
 
+        val obsDigest = observation.uiSnapshot?.digest ?: frame.jpegBytes.contentHashCode()
+        val nowMs = System.currentTimeMillis()
+        if (!observation.hasVisualChanged) {
+            synchronized(visionCacheLock) {
+                val cached = lastCachedResult
+                if (cached != null &&
+                    lastCachedGoal == userGoal &&
+                    lastCachedPkg == observation.foregroundPackage &&
+                    lastCachedDigest == obsDigest &&
+                    (nowMs - lastCachedAtMs) <= MAX_FRESH_FRAME_AGE_MS
+                ) {
+                    return@withContext cached
+                }
+            }
+        }
+
+        runCatching { GeminiModelRegistry.refreshDiscoveryIfNeeded(httpClient, apiKey) }
+
         val compactJpeg = prepareFastVisionJpeg(frame.jpegBytes)
         val base64Jpeg = Base64.encodeToString(compactJpeg, Base64.NO_WRAP)
         val prompt = KavyaVisionParser.buildVisionPrompt(
@@ -1081,10 +1097,7 @@ class KavyaVisionInteractionEngine(
             localFailureContext = localFailureContext,
         )
 
-        val candidateModels = orderModelsAvoidingBusy(VISION_FALLBACK_MODELS)
         val mediaType = "application/json; charset=utf-8".toMediaType()
-        var bestResult: Pair<KavyaScreenUnderstanding, KavyaVisualAction?>? = null
-
         fun buildPayload(): String {
             val generationConfig = JSONObject()
                 .put("temperature", 0.1)
@@ -1116,71 +1129,80 @@ class KavyaVisionInteractionEngine(
             }.toString()
         }
 
-        for (model in candidateModels) {
+        val (fallbackResult, trace) = GeminiModelRegistry.executeWithModelFallback(
+            roleAllowlist = VISION_FALLBACK_MODELS,
+            apiKey = apiKey,
+        ) { model ->
+            var httpOutcome = GeminiHttpOutcome(errorCategory = GeminiErrorCategory.UNKNOWN)
+            var parsedCandidate: Pair<KavyaScreenUnderstanding, KavyaVisualAction?>? = null
             try {
-                var parsedCandidate: Pair<KavyaScreenUnderstanding, KavyaVisualAction?>? = null
                 val request = Request.Builder()
-                    .url("$GEMINI_REST_BASE/$model:generateContent?key=$apiKey")
+                    .url("${GeminiModelRegistry.GEMINI_REST_BASE}/$model:generateContent?key=$apiKey")
                     .post(buildPayload().toRequestBody(mediaType))
                     .build()
 
                 httpClient.newCall(request).execute().use { response ->
-                    when {
-                        response.isSuccessful -> {
-                            val body = response.body?.string().orEmpty()
-                            val text = extractCandidateText(body)?.trim()
-                            if (!text.isNullOrBlank()) {
-                                parsedCandidate = KavyaVisionParser.parseStructuredActionResponse(text, userGoal)
+                    val body = response.body?.string().orEmpty()
+                    if (response.isSuccessful) {
+                        val text = extractCandidateText(body)?.trim()
+                        if (!text.isNullOrBlank()) {
+                            val rawParsed = KavyaVisionParser.parseStructuredActionResponse(text, userGoal)
+                            val act = rawParsed.second
+                            // Local semantic validation: reject incompatible roles (e.g. mic icon for search bar)
+                            if (act != null && !UniversalSemanticClassifier.isCandidateCompatibleWithTarget(
+                                    expectedRole = expectedRole,
+                                    candidateRole = act.semanticRole,
+                                    candidateLabel = act.target,
+                                )
+                            ) {
+                                Log.w(VISION_TAG, "Rejected Gemini Vision target '${act.target}' (role=${act.semanticRole} incompatible with $expectedRole)")
+                                parsedCandidate = KavyaScreenUnderstanding(
+                                    description = "Vision candidate role incompatible (${act.semanticRole} != $expectedRole).",
+                                    targetFound = false,
+                                    confidence = 0f,
+                                ) to null
+                            } else {
+                                parsedCandidate = rawParsed
                             }
+                            httpOutcome = GeminiHttpOutcome(bodyText = text, httpCode = response.code, errorCategory = GeminiErrorCategory.NONE)
+                        } else {
+                            httpOutcome = GeminiHttpOutcome(errorCategory = GeminiErrorCategory.UNKNOWN, errorMessage = "Empty vision body")
                         }
-                        response.code == 429 -> {
-                            markModelBusy(model, BUSY_429_COOLDOWN_MS)
-                            Log.w(VISION_TAG, "Gemini 3.1 Pro vision busy (HTTP 429).")
-                        }
-                        response.code in listOf(500, 502, 503, 504) -> {
-                            markModelBusy(model, BUSY_503_COOLDOWN_MS)
-                            Log.w(VISION_TAG, "Gemini 3.1 Pro vision overloaded (HTTP ${response.code}).")
-                        }
-                        else -> {
-                            Log.w(VISION_TAG, "Gemini 3.1 Pro vision call failed: HTTP ${response.code}")
-                        }
-                    }
-                }
-
-                val result = parsedCandidate
-                if (result != null) {
-                    val (understanding, action) = result
-                    if (bestResult == null || (action != null && bestResult.second == null) ||
-                        (action != null && (bestResult.second?.confidence ?: 0f) < action.confidence)
-                    ) {
-                        bestResult = result
-                    }
-                    if (understanding.targetFound && action != null && action.confidence >= 0.70f) {
-                        Log.i(VISION_TAG, "Gemini vision resolved fast on $model (conf=${action.confidence})")
-                        return@withContext result
-                    }
-                    if (action != null && action.type !in setOf(
-                            KavyaVisualActionType.TAP,
-                            KavyaVisualActionType.DOUBLE_TAP,
-                            KavyaVisualActionType.LONG_PRESS,
-                            KavyaVisualActionType.SELECT,
+                    } else {
+                        val cat = GeminiModelRegistry.classifyHttpFailure(response.code, body)
+                        val retryDelay = GeminiModelRegistry.parseRetryDelayMs(body)
+                        Log.w(VISION_TAG, "Gemini Vision model=$model HTTP ${response.code} ($cat)")
+                        httpOutcome = GeminiHttpOutcome(
+                            httpCode = response.code,
+                            errorCategory = cat,
+                            errorMessage = "HTTP ${response.code}",
+                            retryDelayMs = retryDelay,
                         )
-                    ) {
-                        return@withContext result
                     }
-                    Log.i(VISION_TAG, "Escalating from $model (targetFound=${understanding.targetFound}, conf=${action?.confidence ?: 0f}) to next healthy model")
                 }
+            } catch (e: java.net.SocketTimeoutException) {
+                httpOutcome = GeminiHttpOutcome(errorCategory = GeminiErrorCategory.TIMEOUT, errorMessage = "Vision timeout")
             } catch (e: Exception) {
-                markModelBusy(model, TIMEOUT_COOLDOWN_MS)
-                Log.w(VISION_TAG, "Gemini vision timeout/error on $model (${e.javaClass.simpleName}); skipping to next healthy model.")
+                httpOutcome = GeminiHttpOutcome(errorCategory = GeminiErrorCategory.NETWORK_ERROR, errorMessage = e.javaClass.simpleName)
             }
+            httpOutcome to parsedCandidate
         }
 
-        bestResult ?: (KavyaScreenUnderstanding(
-            description = "Gemini Vision did not return a structured action response.",
+        lastVisionFallbackTrace = trace
+        val finalResult = fallbackResult ?: (KavyaScreenUnderstanding(
+            description = trace.failureReason ?: "Gemini Vision did not return a structured action response.",
             targetFound = false,
             confidence = 0f,
         ) to null)
+
+        synchronized(visionCacheLock) {
+            lastCachedGoal = userGoal
+            lastCachedPkg = observation.foregroundPackage
+            lastCachedDigest = obsDigest
+            lastCachedAtMs = nowMs
+            lastCachedResult = finalResult
+        }
+        finalResult
     }
 
     private fun prepareFastVisionJpeg(rawJpeg: ByteArray): ByteArray {
@@ -1263,6 +1285,10 @@ class KavyaVisionInteractionEngine(
 
     fun invalidatePerceptualCache() {
         changeTracker.invalidate()
+        synchronized(visionCacheLock) {
+            lastCachedResult = null
+            lastCachedGoal = null
+        }
     }
 
     private fun extractCandidateText(responseBody: String): String? {

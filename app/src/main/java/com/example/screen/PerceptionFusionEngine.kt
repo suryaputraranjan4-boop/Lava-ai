@@ -4,8 +4,12 @@ import com.example.control.UiElementSnapshot
 import com.example.data.LearnedUiSelector
 import com.example.execution.SemanticUiRole
 import com.example.execution.UniversalSemanticClassifier
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
 import kotlin.math.abs
@@ -158,6 +162,9 @@ data class FusionTargetResolution(
     val element: FusedUiElement? = null,
     val unifiedState: UnifiedScreenState,
     val reason: String = "",
+    val stageLatenciesMs: Map<PerceptionSource, Long> = emptyMap(),
+    val lateResultsIgnoredCount: Int = 0,
+    val earlyExitedAtSource: PerceptionSource? = null,
 )
 
 /**
@@ -294,9 +301,12 @@ object PerceptionFusionMerger {
         val queryTokens = normQuery.split(' ').filter { it.isNotEmpty() }
         val scored = unifiedState.elements.mapNotNull { elem ->
             if (!elem.isValidated) return@mapNotNull null
-            if (expectedRole != SemanticUiRole.UNKNOWN &&
-                elem.semanticRole != SemanticUiRole.UNKNOWN &&
-                !UniversalSemanticClassifier.isRoleCompatible(elem.semanticRole, expectedRole)
+            if (!UniversalSemanticClassifier.isCandidateCompatibleWithTarget(
+                    expectedRole = expectedRole,
+                    candidateRole = elem.semanticRole,
+                    candidateLabel = elem.displayLabel,
+                    candidateResourceId = elem.resourceId,
+                )
             ) {
                 return@mapNotNull null
             }
@@ -456,8 +466,8 @@ object PerceptionFusionMerger {
     }
 
     /**
-     * Evaluates a learned UI Memory selector against current screen geometry and live Accessibility nodes.
-     * NEVER trusts an unvalidated memory coordinate blindly if screen context/layout changed!
+     * Evaluates learned UI Memory selectors against current screen geometry, rotation, screen context,
+     * freshness TTL, and live Accessibility nodes. NEVER trusts stale/rotated/resized selectors blindly!
      */
     fun validateLearnedSelectorsAgainstLiveScreen(
         selectors: List<LearnedUiSelector>,
@@ -465,6 +475,9 @@ object PerceptionFusionMerger {
         foregroundPackage: String,
         geometry: DisplayGeometry,
         frameVersion: Long,
+        screenContext: String? = null,
+        expectedRole: SemanticUiRole = SemanticUiRole.UNKNOWN,
+        maxAgeMs: Long = 7L * 24L * 60L * 60L * 1000L,
         elapsedMs: Long = 0L,
         nowMs: Long = System.currentTimeMillis(),
     ): SourceObservationBatch {
@@ -486,6 +499,34 @@ object PerceptionFusionMerger {
             if (sel.appPackage != foregroundPackage || sel.isStale) {
                 continue
             }
+            // Reject rotated or materially resized selectors (never tap stale coords on rotated/resized displays)
+            if (sel.displayWidthPx > 0 && sel.displayHeightPx > 0) {
+                if (sel.displayRotation != geometry.rotationDegrees) {
+                    staleIds.add(sel.id)
+                    continue
+                }
+                val wDiff = abs(sel.displayWidthPx - geometry.widthPx).toFloat() / geometry.widthPx.coerceAtLeast(1)
+                val hDiff = abs(sel.displayHeightPx - geometry.heightPx).toFloat() / geometry.heightPx.coerceAtLeast(1)
+                if (wDiff > 0.12f || hDiff > 0.12f) {
+                    staleIds.add(sel.id)
+                    continue
+                }
+            }
+            // Reject mismatched screen context when both are known
+            if (!screenContext.isNullOrBlank() &&
+                sel.screenContext.isNotBlank() &&
+                !sel.screenContext.equals("unknown", ignoreCase = true) &&
+                !screenContext.equals("unknown", ignoreCase = true) &&
+                !sel.screenContext.equals(screenContext, ignoreCase = true)
+            ) {
+                continue
+            }
+            // Enforce selector freshness TTL on real epoch timestamps
+            if (sel.lastVerifiedAt > 1_000_000_000_000L && nowMs > sel.lastVerifiedAt && (nowMs - sel.lastVerifiedAt) > maxAgeMs) {
+                staleIds.add(sel.id)
+                continue
+            }
+
             // Confidence decay from prior failures
             val failurePenalty = sel.failureCount * 0.14f
             if (sel.failureCount >= 2) {
@@ -508,6 +549,16 @@ object PerceptionFusionMerger {
             }
 
             if (matchedNode != null) {
+                val nodeRole = UniversalSemanticClassifier.classify(matchedNode)
+                if (!UniversalSemanticClassifier.isCandidateCompatibleWithTarget(
+                        expectedRole = expectedRole,
+                        candidateRole = nodeRole,
+                        candidateLabel = matchedNode.displayLabel ?: sel.label,
+                        candidateResourceId = matchedNode.viewIdResourceName ?: sel.viewIdResourceName,
+                    )
+                ) {
+                    continue
+                }
                 val baseConf = (0.90f + (sel.successCount.coerceAtMost(5) * 0.015f) - failurePenalty).coerceIn(0.45f, 0.96f)
                 validated.add(
                     PerceivedElementObservation(
@@ -521,7 +572,7 @@ object PerceptionFusionMerger {
                         resourceId = matchedNode.viewIdResourceName ?: sel.viewIdResourceName,
                         className = matchedNode.className ?: sel.className,
                         packageName = foregroundPackage,
-                        semanticRole = UniversalSemanticClassifier.classify(matchedNode),
+                        semanticRole = nodeRole,
                         clickable = matchedNode.isClickable || matchedNode.parentClickable,
                         editable = matchedNode.isEditable,
                         canNativeClick = matchedNode.canNativeClick,
@@ -923,5 +974,203 @@ object PerceptionFusionEngine {
             nowMs = nowMs,
         )
         return PerceptionFusionMerger.resolveTarget(state, targetQuery, expectedRole)
+    }
+
+    /**
+     * Adaptive Lazy-Capture + Early-Verified Perception Fusion coordinator:
+     * 1. Accessibility runs first (<5ms, zero screenshot). High-confidence unique match early-exits immediately.
+     * 2. Validated UI Memory runs second (still zero MediaProjection if verified).
+     * 3. Only if A11y + UI Memory didn't verify, invokes [acquireFrameVersion] and runs OpenCV + OCR
+     *    concurrently on that exact shared frame version. As soon as either finishes with a safe,
+     *    unambiguous, verified target, slower branches are cancelled and late results ignored cleanly.
+     * 4. Escalates to Gemini Vision only if adaptive local fusion still fails or finds conflict/ambiguity.
+     */
+    suspend fun resolveTargetAdaptive(
+        targetQuery: String,
+        expectedRole: SemanticUiRole = SemanticUiRole.UNKNOWN,
+        foregroundPackage: String,
+        screenContext: String,
+        screenDigest: Int,
+        geometry: DisplayGeometry,
+        accessibilityProvider: suspend (frameVersion: Long) -> SourceObservationBatch,
+        uiMemoryProvider: suspend (frameVersion: Long) -> SourceObservationBatch,
+        acquireFrameVersion: suspend () -> Long = { 1L },
+        openCvProvider: (suspend (frameVersion: Long) -> SourceObservationBatch)? = null,
+        ocrProvider: (suspend (frameVersion: Long) -> SourceObservationBatch)? = null,
+        perSourceTimeoutMs: Long = DEFAULT_SOURCE_TIMEOUT_MS,
+        earlyExitReliabilityThreshold: Float = 0.84f,
+        nowMs: () -> Long = { System.currentTimeMillis() },
+    ): FusionTargetResolution {
+        val stageLatencies = linkedMapOf<PerceptionSource, Long>()
+        val collectedBatches = mutableListOf<SourceObservationBatch>()
+
+        suspend fun runStage(
+            source: PerceptionSource,
+            frameVersion: Long,
+            block: suspend () -> SourceObservationBatch,
+        ): SourceObservationBatch {
+            val startNs = System.nanoTime()
+            return try {
+                val b = withTimeoutOrNull(perSourceTimeoutMs) { block() }
+                    ?: SourceObservationBatch(
+                        source = source,
+                        status = ObservationStatus.DETECTION_FAILED,
+                        frameVersion = frameVersion,
+                        capturedAtMs = nowMs(),
+                        elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L),
+                        detail = "${source.name} timed out.",
+                    )
+                val ms = b.elapsedMs.takeIf { it > 0L } ?: ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
+                stageLatencies[source] = ms
+                b.copy(elapsedMs = ms)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                val ms = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
+                stageLatencies[source] = ms
+                SourceObservationBatch(
+                    source = source,
+                    status = ObservationStatus.DETECTION_FAILED,
+                    frameVersion = frameVersion,
+                    capturedAtMs = nowMs(),
+                    elapsedMs = ms,
+                    detail = "${source.name} error: ${t.message ?: t.javaClass.simpleName}",
+                )
+            }
+        }
+
+        // Stage 1: Accessibility fast-path (no MediaProjection capture yet)
+        val a11yBatch = runStage(PerceptionSource.ACCESSIBILITY, 0L) { accessibilityProvider(0L) }
+        collectedBatches.add(a11yBatch)
+        val a11yState = PerceptionFusionMerger.fuse(
+            expectedFrameVersion = 0L,
+            foregroundPackage = foregroundPackage,
+            screenContext = screenContext,
+            screenDigest = screenDigest,
+            geometry = geometry,
+            batches = collectedBatches,
+            nowMs = nowMs(),
+        )
+        val a11yRes = PerceptionFusionMerger.resolveTarget(a11yState, targetQuery, expectedRole)
+        if (a11yRes.resolved && !a11yRes.isAmbiguous && !a11yRes.needsGeminiVisionFallback &&
+            (a11yRes.element?.reliabilityScore ?: 0f) >= earlyExitReliabilityThreshold
+        ) {
+            return a11yRes.copy(
+                stageLatenciesMs = stageLatencies.toMap(),
+                earlyExitedAtSource = PerceptionSource.ACCESSIBILITY,
+            )
+        }
+        if (a11yRes.isAmbiguous) {
+            return a11yRes.copy(stageLatenciesMs = stageLatencies.toMap())
+        }
+
+        // Stage 2: Validated UI Memory fast-path (still no MediaProjection needed if live A11y validated selector)
+        val memBatch = runStage(PerceptionSource.UI_MEMORY, 0L) { uiMemoryProvider(0L) }
+        collectedBatches.add(memBatch)
+        val memState = PerceptionFusionMerger.fuse(
+            expectedFrameVersion = 0L,
+            foregroundPackage = foregroundPackage,
+            screenContext = screenContext,
+            screenDigest = screenDigest,
+            geometry = geometry,
+            batches = collectedBatches,
+            nowMs = nowMs(),
+        )
+        val memRes = PerceptionFusionMerger.resolveTarget(memState, targetQuery, expectedRole)
+        if (memRes.resolved && !memRes.isAmbiguous && !memRes.needsGeminiVisionFallback &&
+            (memRes.element?.reliabilityScore ?: 0f) >= 0.82f
+        ) {
+            return memRes.copy(
+                stageLatenciesMs = stageLatencies.toMap(),
+                earlyExitedAtSource = PerceptionSource.UI_MEMORY,
+            )
+        }
+
+        // Stage 3: Lazy shared frame acquisition + parallel OpenCV & OCR with early verified resolution
+        val sharedFrameVersion = acquireFrameVersion()
+        // Align pre-captured A11y/Memory batches to sharedFrameVersion for unified fusion
+        val alignedBase = collectedBatches.map { it.copy(frameVersion = sharedFrameVersion) }.toMutableList()
+        val pendingVisualSources = listOfNotNull(
+            openCvProvider?.let { PerceptionSource.OPENCV to it },
+            ocrProvider?.let { PerceptionSource.OCR to it },
+        )
+        if (pendingVisualSources.isEmpty()) {
+            val baseState = PerceptionFusionMerger.fuse(
+                expectedFrameVersion = sharedFrameVersion,
+                foregroundPackage = foregroundPackage,
+                screenContext = screenContext,
+                screenDigest = screenDigest,
+                geometry = geometry,
+                batches = alignedBase,
+                nowMs = nowMs(),
+            )
+            return PerceptionFusionMerger.resolveTarget(baseState, targetQuery, expectedRole)
+                .copy(stageLatenciesMs = stageLatencies.toMap())
+        }
+
+        var lateIgnoredCount = 0
+        var earlyResolution: FusionTargetResolution? = null
+        coroutineScope {
+            val channel = Channel<SourceObservationBatch>(capacity = pendingVisualSources.size)
+            val jobs = mutableListOf<Job>()
+            for ((src, provider) in pendingVisualSources) {
+                val job = launch {
+                    val b = runStage(src, sharedFrameVersion) { provider(sharedFrameVersion) }
+                    channel.trySend(b)
+                }
+                jobs.add(job)
+            }
+            var received = 0
+            while (received < pendingVisualSources.size) {
+                val nextBatch = channel.receive()
+                received++
+                alignedBase.add(nextBatch)
+                val interimState = PerceptionFusionMerger.fuse(
+                    expectedFrameVersion = sharedFrameVersion,
+                    foregroundPackage = foregroundPackage,
+                    screenContext = screenContext,
+                    screenDigest = screenDigest,
+                    geometry = geometry,
+                    batches = alignedBase,
+                    nowMs = nowMs(),
+                )
+                val interimRes = PerceptionFusionMerger.resolveTarget(interimState, targetQuery, expectedRole)
+                if (interimRes.resolved &&
+                    !interimRes.isAmbiguous &&
+                    !interimRes.needsGeminiVisionFallback &&
+                    (interimRes.element?.reliabilityScore ?: 0f) >= PerceptionFusionMerger.MIN_AUTOTAP_RELIABILITY
+                ) {
+                    val remainingActive = jobs.count { it.isActive }
+                    if (remainingActive > 0) {
+                        lateIgnoredCount += remainingActive
+                        jobs.forEach { it.cancel() }
+                    }
+                    channel.close()
+                    earlyResolution = interimRes.copy(
+                        stageLatenciesMs = stageLatencies.toMap(),
+                        lateResultsIgnoredCount = lateIgnoredCount,
+                        earlyExitedAtSource = nextBatch.source,
+                    )
+                    break
+                }
+            }
+            channel.close()
+        }
+
+        earlyResolution?.let { return it }
+
+        val finalState = PerceptionFusionMerger.fuse(
+            expectedFrameVersion = sharedFrameVersion,
+            foregroundPackage = foregroundPackage,
+            screenContext = screenContext,
+            screenDigest = screenDigest,
+            geometry = geometry,
+            batches = alignedBase,
+            nowMs = nowMs(),
+        )
+        return PerceptionFusionMerger.resolveTarget(finalState, targetQuery, expectedRole).copy(
+            stageLatenciesMs = stageLatencies.toMap(),
+            lateResultsIgnoredCount = lateIgnoredCount,
+        )
     }
 }

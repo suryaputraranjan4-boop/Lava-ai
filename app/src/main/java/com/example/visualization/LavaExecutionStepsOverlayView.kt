@@ -428,16 +428,21 @@ class LavaExecutionStepsOverlayView(
     ) {
         scratchRect.set(left, top, left + rowW, top + rowH)
         rowBgPaint.color = when (step.status) {
-            StepStatus.RUNNING -> Color.argb(225, 44, 24, 16)
+            StepStatus.RUNNING, StepStatus.VERIFYING -> Color.argb(225, 44, 24, 16)
+            StepStatus.WAITING -> Color.argb(215, 22, 30, 44)
             StepStatus.COMPLETED -> Color.argb(190, 18, 28, 23)
-            StepStatus.FAILED -> Color.argb(205, 42, 18, 20)
-            StepStatus.SKIPPED -> Color.argb(145, 24, 21, 20)
-            StepStatus.PENDING -> Color.argb(175, 22, 18, 16)
+            StepStatus.FAILED, StepStatus.BLOCKED -> Color.argb(205, 42, 18, 20)
+            StepStatus.SKIPPED, StepStatus.CANCELLED -> Color.argb(145, 24, 21, 20)
+            StepStatus.PENDING, StepStatus.READY -> Color.argb(175, 22, 18, 16)
         }
         canvas.drawRoundRect(scratchRect, dp(12f), dp(12f), rowBgPaint)
 
-        if (step.status == StepStatus.RUNNING) {
-            strokePaint.color = Color.argb((210 * pulse).toInt(), 255, 90, 31)
+        if (step.status == StepStatus.RUNNING || step.status == StepStatus.VERIFYING || step.status == StepStatus.WAITING) {
+            strokePaint.color = if (step.status == StepStatus.WAITING) {
+                Color.argb((190 * pulse).toInt(), 56, 189, 248)
+            } else {
+                Color.argb((210 * pulse).toInt(), 255, 90, 31)
+            }
             strokePaint.strokeWidth = dp(1.2f)
             canvas.drawRoundRect(scratchRect, dp(12f), dp(12f), strokePaint)
         }
@@ -455,10 +460,11 @@ class LavaExecutionStepsOverlayView(
                 val check = "✓"
                 canvas.drawText(check, iconCx - badgePaint.measureText(check) * 0.5f, iconCy + dp(3.8f), badgePaint)
             }
-            StepStatus.RUNNING -> {
+            StepStatus.RUNNING, StepStatus.VERIFYING, StepStatus.WAITING -> {
+                val activeHex = if (step.status == StepStatus.WAITING) "#FF38BDF8" else "#FFFF5A1F"
                 fillPaint.color = Color.argb((60 * pulse).toInt(), 255, 90, 31)
                 canvas.drawCircle(iconCx, iconCy, r + dp(2.5f), fillPaint)
-                strokePaint.color = Color.parseColor("#FFFF5A1F")
+                strokePaint.color = Color.parseColor(activeHex)
                 strokePaint.strokeWidth = dp(2.2f)
                 val sweepStart = ((now / 4L) % 360L).toFloat()
                 val arcRect = RectF(iconCx - r, iconCy - r, iconCx + r, iconCy + r)
@@ -466,7 +472,7 @@ class LavaExecutionStepsOverlayView(
                 fillPaint.color = Color.parseColor("#FFFFB067")
                 canvas.drawCircle(iconCx, iconCy, dp(3.2f), fillPaint)
             }
-            StepStatus.FAILED -> {
+            StepStatus.FAILED, StepStatus.BLOCKED -> {
                 fillPaint.color = Color.parseColor("#FFEF4444")
                 canvas.drawCircle(iconCx, iconCy, r, fillPaint)
                 badgePaint.color = Color.WHITE
@@ -474,16 +480,16 @@ class LavaExecutionStepsOverlayView(
                 val x = "✕"
                 canvas.drawText(x, iconCx - badgePaint.measureText(x) * 0.5f, iconCy + dp(3.5f), badgePaint)
             }
-            StepStatus.SKIPPED -> {
+            StepStatus.SKIPPED, StepStatus.CANCELLED -> {
                 strokePaint.color = Color.parseColor("#FF8C7E76")
                 strokePaint.strokeWidth = dp(1.3f)
                 canvas.drawCircle(iconCx, iconCy, r, strokePaint)
                 badgePaint.color = Color.parseColor("#FFB9ACA3")
                 badgePaint.textSize = dp(9f)
-                val skip = "↷"
+                val skip = if (step.status == StepStatus.CANCELLED) "⊘" else "↷"
                 canvas.drawText(skip, iconCx - badgePaint.measureText(skip) * 0.5f, iconCy + dp(3.2f), badgePaint)
             }
-            StepStatus.PENDING -> {
+            StepStatus.PENDING, StepStatus.READY -> {
                 fillPaint.color = Color.argb(210, 40, 32, 28)
                 canvas.drawCircle(iconCx, iconCy, r, fillPaint)
                 badgePaint.color = Color.parseColor("#FFD2C5BC")
@@ -526,7 +532,7 @@ class LavaExecutionStepsOverlayView(
         val textLeft = left + dp(36f)
         val titleMaxW = (modeLeft - textLeft - dp(6f)).coerceAtLeast(dp(40f))
         titlePaint.color = when (step.status) {
-            StepStatus.SKIPPED -> Color.parseColor("#FF9E9188")
+            StepStatus.SKIPPED, StepStatus.CANCELLED -> Color.parseColor("#FF9E9188")
             else -> Color.parseColor("#FFF8F4F0")
         }
         titlePaint.textSize = dp(11.2f)
@@ -534,17 +540,23 @@ class LavaExecutionStepsOverlayView(
 
         val detailStr = step.detail.ifBlank {
             when (step.status) {
-                StepStatus.PENDING -> "Waiting…"
+                StepStatus.PENDING -> "Pending…"
+                StepStatus.READY -> "Ready…"
+                StepStatus.WAITING -> "Waiting…"
                 StepStatus.RUNNING -> "Executing now…"
+                StepStatus.VERIFYING -> "Verifying…"
                 StepStatus.COMPLETED -> "Done"
                 StepStatus.FAILED -> "Failed"
+                StepStatus.BLOCKED -> "Blocked"
                 StepStatus.SKIPPED -> "Skipped"
+                StepStatus.CANCELLED -> "Cancelled"
             }
         }
         subtitlePaint.color = when (step.status) {
-            StepStatus.FAILED -> Color.parseColor("#FFFCA5A5")
+            StepStatus.FAILED, StepStatus.BLOCKED -> Color.parseColor("#FFFCA5A5")
             StepStatus.COMPLETED -> Color.parseColor("#FF86EFAC")
-            StepStatus.RUNNING -> Color.parseColor("#FFFFB088")
+            StepStatus.RUNNING, StepStatus.VERIFYING -> Color.parseColor("#FFFFB088")
+            StepStatus.WAITING -> Color.parseColor("#FF7DD3FC")
             else -> Color.parseColor("#FF9E9188")
         }
         subtitlePaint.textSize = dp(9.5f)

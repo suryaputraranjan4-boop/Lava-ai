@@ -1,11 +1,14 @@
 package com.example
 
 import com.example.execution.CommandClassification
+import com.example.execution.CommandComplexity
+import com.example.execution.CommandResolutionContext
 import com.example.execution.DynamicTaskGraphController
 import com.example.execution.ExecutionStep
 import com.example.execution.FastAiCommandPlanner
 import com.example.execution.MidExecutionModificationKind
 import com.example.execution.PlannedStepTask
+import com.example.execution.RoutingPath
 import com.example.execution.SingleStepExecutor
 import com.example.execution.StepActionKind
 import com.example.execution.StepExecutionEngine
@@ -14,6 +17,7 @@ import com.example.execution.StepExecutionOverlayState
 import com.example.execution.StepExecutionPlanner
 import com.example.execution.StepOutcome
 import com.example.execution.StepStatus
+import com.example.execution.ContextualStepExecutor
 import com.example.model.InstalledAppInfo
 import com.example.model.LavaCommand
 import com.example.service.AutonomousTaskGuard
@@ -602,7 +606,7 @@ class StepExecutionSystemTest {
         assertTrue(runResult.completed)
         assertEquals(1, openCount) // Never repeated completed s1_open!
         assertEquals(listOf("s1_open", "s3_open_chat"), executedIds)
-        assertEquals(StepStatus.SKIPPED, runResult.finalState.steps.first { it.id == "s2_send" }.status)
+        assertEquals(StepStatus.CANCELLED, runResult.finalState.steps.first { it.id == "s2_send" }.status)
         assertEquals(StepStatus.COMPLETED, runResult.finalState.steps.first { it.id == "s3_open_chat" }.status)
 
         // Case B: Mid-run replacement ("Nahi ruk, Chrome nahi YouTube khol") preserves completed step
@@ -672,4 +676,360 @@ class StepExecutionSystemTest {
         assertEquals(2, maxConcurrentNonUi)
         assertEquals(1, maxConcurrentUi)
     }
+
+    @Test
+    fun greetingsWithKaroSuffix_neverRouteToAutomationAndPreserveNormalChat() {
+        val greetingVariants = listOf(
+            "Hello karo",
+            "Hi karo",
+            "Namaste karo",
+            "Hello",
+            "How are you?",
+            "Hey Lava hello",
+        )
+        greetingVariants.forEach { text ->
+            val routing = StepExecutionPlanner.analyzeAndRoute(text, installedApps)
+            assertEquals("Expected NORMAL_CHAT for '$text'", CommandComplexity.NORMAL_CHAT, routing.complexity)
+            assertEquals("Expected DIRECT_CHAT for '$text'", RoutingPath.DIRECT_CHAT, routing.routingPath)
+            assertTrue(routing.classification is CommandClassification.NormalChat)
+            assertFalse(StepExecutionPlanner.mightBeComplexActionCommand(text, installedApps))
+            assertFalse(StepExecutionPlanner.requiresAiIntentUnderstanding(text, installedApps))
+        }
+    }
+
+    @Test
+    fun anaphoricContextResolution_preservesOriginalTranscriptAndBlocksUnresolvedRefs() {
+        val raw = "Uske andar lo-fi music search karo"
+        val ctx = CommandResolutionContext(
+            lastCommand = "Open YouTube",
+            lastAppPackage = "com.google.android.youtube",
+            lastAppLabel = "YouTube",
+        )
+        val routing = StepExecutionPlanner.analyzeAndRoute(raw, installedApps, ctx)
+        assertEquals(raw, routing.analysis.originalTranscript)
+        assertTrue(routing.analysis.contextReferences.any { it.startsWith("prior_app:") })
+        assertTrue(routing.classification is CommandClassification.ActionPlan)
+        val plan = (routing.classification as CommandClassification.ActionPlan).task
+        assertEquals("com.google.android.youtube", plan.steps.first().targetPackage)
+
+        // Replay prior command while preserving originalTranscript intact
+        val replayRouting = StepExecutionPlanner.analyzeAndRoute("Jo pehle bola tha wahi karna", installedApps, ctx)
+        assertEquals("Jo pehle bola tha wahi karna", replayRouting.analysis.originalTranscript)
+        assertTrue(replayRouting.analysis.contextReferences.any { it.startsWith("prior_command:") })
+        assertTrue(replayRouting.classification is CommandClassification.ActionPlan)
+
+        // Empty prior context for anaphoric reference -> NeedsClarification instead of blind execution
+        val missingCtxRouting = StepExecutionPlanner.analyzeAndRoute("Uske andar search karo", installedApps, CommandResolutionContext())
+        assertEquals(RoutingPath.CLARIFICATION_NEEDED, missingCtxRouting.routingPath)
+        assertTrue(missingCtxRouting.classification is CommandClassification.NeedsClarification)
+    }
+
+    @Test
+    fun semanticValidation_blocksMissingParamsContradictionsAndInvalidDependencies() {
+        // Missing search query
+        val bareSearch = StepExecutionPlanner.analyzeAndRoute("YouTube par search karo", installedApps)
+        assertEquals(RoutingPath.CLARIFICATION_NEEDED, bareSearch.routingPath)
+        assertTrue(bareSearch.classification is CommandClassification.NeedsClarification)
+        assertTrue(bareSearch.validation.issues.any { it.code == "MISSING_SEARCH_QUERY" })
+
+        // Contradictory command
+        val contradiction = StepExecutionPlanner.analyzeAndRoute("WhatsApp kholo aur mat kholo", installedApps)
+        assertEquals(RoutingPath.CLARIFICATION_NEEDED, contradiction.routingPath)
+        assertTrue(contradiction.validation.issues.any { it.code == "CONTRADICTORY_INTENT" })
+
+        // Invalid dependency ordering
+        val analysis = StepExecutionPlanner.analyzeLocally("Open Settings then Open Chrome", installedApps)
+        val invalidDepPlan = CommandClassification.ActionPlan(
+            PlannedStepTask(
+                id = "bad_dep",
+                originalCommand = "Open Settings then Chrome",
+                summaryTitle = "Bad dep",
+                steps = listOf(
+                    ExecutionStep(
+                        id = "s1",
+                        index = 1,
+                        title = "Open Settings",
+                        actionKind = StepActionKind.OPEN_APP,
+                        targetPackage = "com.android.settings",
+                        dependencies = listOf("non_existent_step"),
+                    )
+                ),
+            )
+        )
+        val invalidResult = StepExecutionPlanner.validateSemantically(analysis, invalidDepPlan, installedApps)
+        assertFalse(invalidResult.isValid)
+        assertTrue(invalidResult.issues.any { it.code == "INVALID_DEPENDENCY_ORDER" })
+    }
+
+    @Test
+    fun multiFactorComplexityRouting_separatesSimpleMediumAndComplex() {
+        val simple = StepExecutionPlanner.analyzeAndRoute("Open YouTube", installedApps)
+        assertEquals(CommandComplexity.SIMPLE, simple.complexity)
+        assertEquals(RoutingPath.LOCAL_FAST_PATH, simple.routingPath)
+
+        val medium = StepExecutionPlanner.analyzeAndRoute(
+            "Open YouTube and search Hero and then open Chrome and search Hello",
+            installedApps,
+        )
+        assertTrue(medium.complexity == CommandComplexity.MEDIUM || medium.complexity == CommandComplexity.COMPLEX)
+        assertTrue(medium.classification is CommandClassification.ActionPlan)
+
+        val complex = StepExecutionPlanner.analyzeAndRoute(
+            "YouTube khol bhai, lo-fi beats search kar aur pehla video chala de aur uske baad WhatsApp pe Rahul ko bhej de",
+            installedApps,
+        )
+        assertEquals(CommandComplexity.COMPLEX, complex.complexity)
+        assertEquals(RoutingPath.AI_PLANNER_PATH, complex.routingPath)
+    }
+
+    @Test
+    fun stepExecutionLifecycle_emitsReadyWaitingVerifyingBlockedAndPrivacySafeMetrics() = runTest {
+        val seenStatuses = linkedSetOf<StepStatus>()
+        val plan = PlannedStepTask(
+            id = "lifecycle_dag",
+            originalCommand = "Wait for prep, tap Verified Button",
+            summaryTitle = "Lifecycle test",
+            steps = listOf(
+                ExecutionStep(
+                    id = "s1_wait",
+                    index = 1,
+                    title = "Wait settle",
+                    actionKind = StepActionKind.WAIT_FOR_CONDITION,
+                    waitConditionText = "Ready",
+                ),
+                ExecutionStep(
+                    id = "s2_tap",
+                    index = 2,
+                    title = "Tap Ready Button",
+                    actionKind = StepActionKind.TAP_ELEMENT,
+                    mode = StepExecutionMode.ACCESSIBILITY_UI,
+                    targetElementQuery = "Ready Button",
+                    dependencies = listOf("s1_wait"),
+                    verificationRequirement = "Confirm target view changed",
+                ),
+                ExecutionStep(
+                    id = "s3_blocked",
+                    index = 3,
+                    title = "Blocked step",
+                    actionKind = StepActionKind.OPEN_APP,
+                    targetPackage = "com.android.settings",
+                    dependencies = listOf("missing_dep"),
+                ),
+            ),
+        )
+        val engine = StepExecutionEngine(
+            contextualExecutor = ContextualStepExecutor { step, _ ->
+                StepOutcome(
+                    success = true,
+                    modeUsed = step.mode,
+                    detail = "Executed ${step.id}",
+                )
+            },
+        )
+        val result = engine.executePlan(plan) { state ->
+            state.steps.forEach { seenStatuses.add(it.status) }
+        }
+        assertTrue(seenStatuses.contains(StepStatus.WAITING))
+        assertTrue(seenStatuses.contains(StepStatus.VERIFYING))
+        assertTrue(seenStatuses.contains(StepStatus.COMPLETED))
+        // Step with missing prerequisite becomes BLOCKED rather than executing blindly
+        assertEquals(StepStatus.BLOCKED, result.finalState.steps.first { it.id == "s3_blocked" }.status)
+        assertFalse(result.completed)
+        assertTrue(result.latencyMetrics.totalEndToEndMs >= 0L)
+    }
+
+    @Test
+    fun plannerJson_parsesClarificationQuestionIntoNeedsClarification() {
+        val json = """
+            {
+              "is_action": true,
+              "clarification_question": "Which contact named Rahul should I message?",
+              "understood_goal": "Send WhatsApp message to Rahul",
+              "steps": []
+            }
+        """.trimIndent()
+        val parsed = FastAiCommandPlanner.parseJsonPlan(
+            jsonText = json,
+            rawCommand = "Message Rahul",
+            installedApps = installedApps,
+        )
+        assertTrue(parsed is CommandClassification.NeedsClarification)
+        val clarify = parsed as CommandClassification.NeedsClarification
+        assertEquals("Which contact named Rahul should I message?", clarify.question)
+    }
+
+    @Test
+    fun installedNativeApp_neverRoutesToChromeAcrossUrlSearchOrLiveGuardrails() {
+        val ytUrlRouting = StepExecutionPlanner.analyzeAndRoute("youtube.com kholo", installedApps)
+        assertTrue(ytUrlRouting.classification is CommandClassification.ActionPlan)
+        val ytUrlStep = (ytUrlRouting.classification as CommandClassification.ActionPlan).task.steps.first()
+        assertEquals(StepActionKind.OPEN_APP, ytUrlStep.actionKind)
+        assertEquals("com.google.android.youtube", ytUrlStep.targetPackage)
+
+        val ytSearchUrlRouting = StepExecutionPlanner.analyzeAndRoute(
+            "https://www.youtube.com/results?search_query=lo-fi+beats open karo",
+            installedApps,
+        )
+        assertTrue(ytSearchUrlRouting.classification is CommandClassification.ActionPlan)
+        val ytSearchStep = (ytSearchUrlRouting.classification as CommandClassification.ActionPlan).task.steps.first()
+        assertEquals(StepActionKind.IN_APP_SEARCH_INTENT, ytSearchStep.actionKind)
+        assertEquals("com.google.android.youtube", ytSearchStep.targetPackage)
+        assertEquals("lo-fi beats", ytSearchStep.textPayload)
+
+        val alreadyOpenRouting = StepExecutionPlanner.analyzeAndRoute(
+            "YouTube open hai usme Hero search karo",
+            installedApps,
+        )
+        assertTrue(alreadyOpenRouting.classification is CommandClassification.ActionPlan)
+        val alreadyOpenStep = (alreadyOpenRouting.classification as CommandClassification.ActionPlan).task.steps.first()
+        assertEquals(StepActionKind.IN_APP_SEARCH_INTENT, alreadyOpenStep.actionKind)
+        assertEquals("com.google.android.youtube", alreadyOpenStep.targetPackage)
+        assertEquals("Hero", alreadyOpenStep.textPayload)
+
+        val fgRouting = StepExecutionPlanner.analyzeAndRoute(
+            rawTranscript = "Isme cricket highlights search karo",
+            installedApps = installedApps,
+            context = CommandResolutionContext(
+                activeForegroundPackage = "com.google.android.youtube",
+                activeForegroundLabel = "YouTube",
+            ),
+        )
+        assertTrue(fgRouting.classification is CommandClassification.ActionPlan)
+        val fgStep = (fgRouting.classification as CommandClassification.ActionPlan).task.steps.first()
+        assertEquals(StepActionKind.IN_APP_SEARCH_INTENT, fgStep.actionKind)
+        assertEquals("com.google.android.youtube", fgStep.targetPackage)
+        assertEquals("cricket highlights", fgStep.textPayload)
+
+        val guardedOpenChrome = StepExecutionPlanner.guardAgainstUnrequestedBrowserRedirect(
+            command = LavaCommand.OpenApp("com.android.chrome", "Chrome"),
+            lastUserText = "youtube.com open karo",
+            installedApps = installedApps,
+        )
+        assertTrue(guardedOpenChrome is LavaCommand.OpenApp)
+        assertEquals("com.google.android.youtube", (guardedOpenChrome as LavaCommand.OpenApp).packageName)
+
+        val guardedTypeDomain = StepExecutionPlanner.guardAgainstUnrequestedBrowserRedirect(
+            command = LavaCommand.TypeText("youtube.com"),
+            lastUserText = "Open youtube",
+            installedApps = installedApps,
+        )
+        assertTrue(guardedTypeDomain is LavaCommand.OpenApp)
+        assertEquals("com.google.android.youtube", (guardedTypeDomain as LavaCommand.OpenApp).packageName)
+
+        val guardedVisualChrome = StepExecutionPlanner.guardAgainstUnrequestedBrowserRedirect(
+            command = LavaCommand.VisualInteract("Open Chrome and search youtube.com"),
+            lastUserText = "Mera YouTube kholo",
+            installedApps = installedApps,
+        )
+        assertTrue(guardedVisualChrome is LavaCommand.OpenApp)
+        assertEquals("com.google.android.youtube", (guardedVisualChrome as LavaCommand.OpenApp).packageName)
+
+        val aiChromeUrlJson = """
+            {
+              "is_action": true,
+              "understood_goal": "Search Hero on YouTube",
+              "steps": [
+                {"action": "open_url", "app": "Chrome", "url": "https://www.youtube.com/results?search_query=Hero"}
+              ]
+            }
+        """.trimIndent()
+        val aiParsed = FastAiCommandPlanner.parseJsonPlan(aiChromeUrlJson, "Search Hero on YouTube", installedApps)
+        assertTrue(aiParsed is CommandClassification.ActionPlan)
+        val aiStep = (aiParsed as CommandClassification.ActionPlan).task.steps.first()
+        assertEquals(StepActionKind.IN_APP_SEARCH_INTENT, aiStep.actionKind)
+        assertEquals("com.google.android.youtube", aiStep.targetPackage)
+        assertEquals("Hero", aiStep.textPayload)
+    }
+
+    @Test
+    fun unavailableApp_returnsClarificationQuestionInsteadOfSilentChrome() {
+        val appsWithoutTelegram = installedApps
+        val tgRouting = StepExecutionPlanner.analyzeAndRoute("Open Telegram", appsWithoutTelegram)
+        assertEquals(RoutingPath.CLARIFICATION_NEEDED, tgRouting.routingPath)
+        assertTrue(tgRouting.classification is CommandClassification.NeedsClarification)
+        val tgClarify = tgRouting.classification as CommandClassification.NeedsClarification
+        assertTrue(tgClarify.question.contains("Telegram", ignoreCase = true))
+        assertTrue(tgClarify.question.contains("available nahi hai", ignoreCase = true))
+        assertTrue(tgClarify.question.contains("Chrome", ignoreCase = true))
+        assertEquals("Telegram", tgClarify.unavailableAppName)
+
+        val appsWithoutWhatsApp = installedApps.filterNot { it.packageName == "com.whatsapp" }
+        val waRouting = StepExecutionPlanner.analyzeAndRoute("WhatsApp pe Rahul ko Hi bhejo", appsWithoutWhatsApp)
+        assertEquals(RoutingPath.CLARIFICATION_NEEDED, waRouting.routingPath)
+        assertTrue(waRouting.classification is CommandClassification.NeedsClarification)
+        val waClarify = waRouting.classification as CommandClassification.NeedsClarification
+        assertTrue(waClarify.question.contains("WhatsApp", ignoreCase = true))
+        assertTrue(waClarify.question.contains("Chrome", ignoreCase = true))
+        assertTrue(waClarify.question.contains("SMS", ignoreCase = true))
+        assertEquals("WHATSAPP_MESSAGE", waClarify.pendingActionKind)
+
+        val aiMissingAppJson = """
+            {
+              "is_action": true,
+              "understood_goal": "Search funny reels on Snapchat",
+              "steps": [
+                {"action": "search", "app": "Snapchat", "query": "funny reels"}
+              ]
+            }
+        """.trimIndent()
+        val aiMissing = FastAiCommandPlanner.parseJsonPlan(
+            jsonText = aiMissingAppJson,
+            rawCommand = "Search funny reels on Snapchat",
+            installedApps = installedApps,
+        )
+        assertTrue(aiMissing is CommandClassification.NeedsClarification)
+        val aiClarify = aiMissing as CommandClassification.NeedsClarification
+        assertEquals("Snapchat", aiClarify.unavailableAppName)
+        assertEquals("funny reels", aiClarify.pendingQuery)
+    }
+
+    @Test
+    fun unavailableAppClarification_followUpResolvesToBrowserOrAlternateAppOrSms() {
+        val searchClarifyCtx = CommandResolutionContext(
+            pendingUnavailableApp = "Snapchat",
+            pendingClarificationAction = "SEARCH",
+            pendingClarificationQuery = "funny reels",
+        )
+        val browserFollowUp = StepExecutionPlanner.analyzeAndRoute(
+            rawTranscript = "Haan Chrome browser me kar do",
+            installedApps = installedApps,
+            context = searchClarifyCtx,
+        )
+        assertTrue(browserFollowUp.classification is CommandClassification.ActionPlan)
+        val browserStep = (browserFollowUp.classification as CommandClassification.ActionPlan).task.steps.first()
+        assertEquals(StepActionKind.OPEN_BROWSER_SEARCH_URL, browserStep.actionKind)
+        assertEquals("com.android.chrome", browserStep.targetPackage)
+        assertEquals("funny reels", browserStep.textPayload)
+
+        val altAppFollowUp = StepExecutionPlanner.analyzeAndRoute(
+            rawTranscript = "YouTube me kar do",
+            installedApps = installedApps,
+            context = searchClarifyCtx,
+        )
+        assertTrue(altAppFollowUp.classification is CommandClassification.ActionPlan)
+        val ytStep = (altAppFollowUp.classification as CommandClassification.ActionPlan).task.steps.first()
+        assertEquals(StepActionKind.IN_APP_SEARCH_INTENT, ytStep.actionKind)
+        assertEquals("com.google.android.youtube", ytStep.targetPackage)
+        assertEquals("funny reels", ytStep.textPayload)
+
+        val appsWithoutWa = installedApps.filterNot { it.packageName == "com.whatsapp" } +
+            InstalledAppInfo("Messages", "com.google.android.apps.messaging")
+        val waClarifyCtx = CommandResolutionContext(
+            pendingUnavailableApp = "WhatsApp",
+            pendingClarificationAction = "WHATSAPP_MESSAGE",
+            pendingClarificationRecipient = "Rahul",
+            pendingClarificationMessage = "Hi",
+        )
+        val smsFollowUp = StepExecutionPlanner.analyzeAndRoute(
+            rawTranscript = "SMS se bhej do",
+            installedApps = appsWithoutWa,
+            context = waClarifyCtx,
+        )
+        assertTrue(smsFollowUp.classification is CommandClassification.ActionPlan)
+        val smsSteps = (smsFollowUp.classification as CommandClassification.ActionPlan).task.steps
+        assertEquals(StepActionKind.DIRECT_SMS_CHAT, smsSteps.first().actionKind)
+        assertEquals("Rahul", smsSteps.first().recipient)
+        assertEquals("Hi", smsSteps.first().textPayload)
+    }
 }
+

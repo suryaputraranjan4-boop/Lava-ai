@@ -10,6 +10,46 @@ import kotlinx.coroutines.ensureActive
 import java.util.concurrent.ConcurrentLinkedQueue
 
 /**
+ * Privacy-safe per-stage execution latency summary (zero PII, zero screenshots, zero messages).
+ */
+data class ExecutionLatencyMetrics(
+    val commandUnderstandingMs: Long = 0L,
+    val localPlannerMs: Long = 0L,
+    val geminiPlanningMs: Long = 0L,
+    val screenCaptureMs: Long = 0L,
+    val accessibilityMs: Long = 0L,
+    val uiMemoryMs: Long = 0L,
+    val openCvMs: Long = 0L,
+    val ocrMs: Long = 0L,
+    val fusionMs: Long = 0L,
+    val visionFallbackMs: Long = 0L,
+    val actionMs: Long = 0L,
+    val waitingDurationMs: Long = 0L,
+    val verificationMs: Long = 0L,
+    val recoveryMs: Long = 0L,
+    val lateResultsIgnoredCount: Int = 0,
+    val totalEndToEndMs: Long = 0L,
+) {
+    fun accumulate(delta: ExecutionLatencyMetrics): ExecutionLatencyMetrics = copy(
+        commandUnderstandingMs = commandUnderstandingMs + delta.commandUnderstandingMs,
+        localPlannerMs = localPlannerMs + delta.localPlannerMs,
+        geminiPlanningMs = geminiPlanningMs + delta.geminiPlanningMs,
+        screenCaptureMs = screenCaptureMs + delta.screenCaptureMs,
+        accessibilityMs = accessibilityMs + delta.accessibilityMs,
+        uiMemoryMs = uiMemoryMs + delta.uiMemoryMs,
+        openCvMs = openCvMs + delta.openCvMs,
+        ocrMs = ocrMs + delta.ocrMs,
+        fusionMs = fusionMs + delta.fusionMs,
+        visionFallbackMs = visionFallbackMs + delta.visionFallbackMs,
+        actionMs = actionMs + delta.actionMs,
+        waitingDurationMs = waitingDurationMs + delta.waitingDurationMs,
+        verificationMs = verificationMs + delta.verificationMs,
+        recoveryMs = recoveryMs + delta.recoveryMs,
+        lateResultsIgnoredCount = lateResultsIgnoredCount + delta.lateResultsIgnoredCount,
+    )
+}
+
+/**
  * Shared long-horizon execution context carried across multi-app steps and persisted in
  * [com.example.data.LavaMemoryStore] checkpoints so interrupted or time-delayed workflows
  * resume cleanly without losing discovered files, links, captions, or installed packages.
@@ -23,6 +63,7 @@ data class WorkflowExecutionContext(
     val observedWaitingIntervalsMs: MutableList<Long> = mutableListOf(),
     var activeAppPackage: String? = null,
     var activeAppLabel: String? = null,
+    var latencyMetrics: ExecutionLatencyMetrics = ExecutionLatencyMetrics(),
 ) {
     fun putArtifact(key: String, value: String) {
         if (key.isNotBlank() && value.isNotBlank()) {
@@ -288,6 +329,7 @@ data class StepOutcome(
     val discoveredFile: VerifiedFileArtifact? = null,
     val observedWaitIntervalsMs: List<Long> = emptyList(),
     val isRecoverableFailure: Boolean = false,
+    val stageLatencies: ExecutionLatencyMetrics? = null,
 )
 
 fun interface SingleStepExecutor {
@@ -304,6 +346,7 @@ data class StepTaskRunResult(
     val summary: String,
     val context: WorkflowExecutionContext = WorkflowExecutionContext(),
     val cancelledByConfirmation: Boolean = false,
+    val latencyMetrics: ExecutionLatencyMetrics = context.latencyMetrics,
 )
 
 /**
@@ -450,9 +493,11 @@ class StepExecutionEngine(
                     is DynamicTaskGraphController.Mutation.CancelPending -> {
                         for (j in currentIndex until steps.size) {
                             val candidate = steps[j]
-                            if (candidate.status == StepStatus.PENDING && mutation.predicate(candidate)) {
+                            if ((candidate.status == StepStatus.PENDING || candidate.status == StepStatus.READY) &&
+                                mutation.predicate(candidate)
+                            ) {
                                 steps[j] = candidate.copy(
-                                    status = StepStatus.SKIPPED,
+                                    status = StepStatus.CANCELLED,
                                     detail = mutation.reason,
                                 )
                             }
@@ -479,6 +524,7 @@ class StepExecutionEngine(
 
         var idx = 0
         var lastDetail = ""
+        val runStartNs = System.nanoTime()
         try {
             while (true) {
                 applyDynamicMutations(idx)
@@ -486,41 +532,54 @@ class StepExecutionEngine(
                 currentCoroutineContext().ensureActive()
                 val current = steps[idx]
 
-                // Invariant: NEVER repeat already verified/completed or skipped steps (critical for resume & recovery).
+                // Invariant: NEVER repeat already verified/completed, skipped, or cancelled steps.
                 if (current.status == StepStatus.SKIPPED ||
+                    current.status == StepStatus.CANCELLED ||
                     current.status == StepStatus.COMPLETED ||
                     current.id in context.verifiedStepIds
                 ) {
-                    if (current.status != StepStatus.COMPLETED && current.status != StepStatus.SKIPPED) {
+                    if (current.status != StepStatus.COMPLETED &&
+                        current.status != StepStatus.SKIPPED &&
+                        current.status != StepStatus.CANCELLED
+                    ) {
                         steps[idx] = current.copy(status = StepStatus.COMPLETED)
                     }
                     idx++
                     continue
                 }
 
-                // Step dependency guard
+                // Step dependency guard -> BLOCKED if unmet dependencies remain.
                 if (!areDependenciesSatisfied(current)) {
                     val missing = current.dependencies.filterNot { depId ->
                         depId in context.verifiedStepIds ||
                             steps.any { it.id == depId && (it.status == StepStatus.COMPLETED || it.status == StepStatus.SKIPPED) }
                     }
                     steps[idx] = current.copy(
-                        status = StepStatus.FAILED,
-                        detail = "Unmet step dependencies: ${missing.joinToString()}",
+                        status = StepStatus.BLOCKED,
+                        detail = "Blocked by unmet dependencies: ${missing.joinToString()}",
+                    )
+                    context.latencyMetrics = context.latencyMetrics.copy(
+                        totalEndToEndMs = ((System.nanoTime() - runStartNs) / 1_000_000L).coerceAtLeast(0L),
                     )
                     onCheckpoint?.invoke(currentTaskSnapshot(), context, "FAILED")
                     val failedState = emit(
                         running = false,
                         completed = false,
                         hasFailure = true,
-                        headline = "Dependency unmet for ${current.title}",
+                        headline = "Dependency blocked for ${current.title}",
                     )
                     return StepTaskRunResult(
                         completed = false,
                         finalState = failedState,
                         summary = "Step '${current.title}' blocked by unmet dependencies: ${missing.joinToString()}",
                         context = context,
+                        latencyMetrics = context.latencyMetrics,
                     )
+                }
+
+                // Dependencies satisfied -> transition PENDING -> READY
+                if (current.status == StepStatus.PENDING) {
+                    steps[idx] = current.copy(status = StepStatus.READY)
                 }
 
                 // Action batching: execute contiguous independent non-UI preparation steps concurrently
@@ -664,7 +723,7 @@ class StepExecutionEngine(
                     onCheckpoint?.invoke(currentTaskSnapshot(), context, "WAITING")
                 }
 
-                steps[idx] = current.copy(status = StepStatus.RUNNING)
+                steps[idx] = current.copy(status = if (isWaitStep) StepStatus.WAITING else StepStatus.RUNNING)
                 emit(
                     running = true,
                     completed = false,
@@ -672,9 +731,11 @@ class StepExecutionEngine(
                     headline = "Step ${idx + 1}/${steps.size}: ${current.title}",
                 )
 
+                val stepStartNs = System.nanoTime()
                 val effectiveMaxRetries = current.maxRetries.coerceIn(0, maxUiRecoveryRetries.coerceAtLeast(current.maxRetries))
                 var outcome = contextualExecutor.executeStep(steps[idx], context)
                 var recoveryAttempt = 0
+                val recStartNs = System.nanoTime()
                 while (!outcome.success &&
                     outcome.fallbackReplacementSteps.isEmpty() &&
                     (outcome.modeUsed == StepExecutionMode.ACCESSIBILITY_UI || outcome.isRecoverableFailure) &&
@@ -691,6 +752,27 @@ class StepExecutionEngine(
                     currentCoroutineContext().ensureActive()
                     outcome = contextualExecutor.executeStep(steps[idx], context)
                 }
+                val stepElapsedMs = ((System.nanoTime() - stepStartNs) / 1_000_000L).coerceAtLeast(0L)
+                val recElapsedMs = if (recoveryAttempt > 0) ((System.nanoTime() - recStartNs) / 1_000_000L).coerceAtLeast(0L) else 0L
+
+                outcome.stageLatencies?.let { stageDelta ->
+                    context.latencyMetrics = context.latencyMetrics.accumulate(stageDelta)
+                }
+                if (isWaitStep) {
+                    context.latencyMetrics = context.latencyMetrics.copy(
+                        waitingDurationMs = context.latencyMetrics.waitingDurationMs + stepElapsedMs,
+                    )
+                } else if (outcome.stageLatencies == null) {
+                    context.latencyMetrics = context.latencyMetrics.copy(
+                        actionMs = context.latencyMetrics.actionMs + stepElapsedMs,
+                    )
+                }
+                if (recElapsedMs > 0L && (outcome.stageLatencies?.recoveryMs ?: 0L) == 0L) {
+                    context.latencyMetrics = context.latencyMetrics.copy(
+                        recoveryMs = context.latencyMetrics.recoveryMs + recElapsedMs,
+                    )
+                }
+
                 lastDetail = outcome.detail
 
                 if (outcome.observedWaitIntervalsMs.isNotEmpty()) {
@@ -698,6 +780,15 @@ class StepExecutionEngine(
                 }
 
                 if (outcome.success) {
+                    if (current.verificationRequirement.isNotBlank() && !isWaitStep) {
+                        steps[idx] = steps[idx].copy(status = StepStatus.VERIFYING)
+                        emit(
+                            running = true,
+                            completed = false,
+                            hasFailure = false,
+                            headline = "Verifying: ${current.title}",
+                        )
+                    }
                     outcome.contextUpdates.forEach { (k, v) -> context.putArtifact(k, v) }
                     outcome.discoveredFile?.let { file ->
                         val outKey = current.contextOutputKey ?: "latest_download"
@@ -760,6 +851,9 @@ class StepExecutionEngine(
                         mode = outcome.modeUsed,
                         detail = outcome.detail,
                     )
+                    context.latencyMetrics = context.latencyMetrics.copy(
+                        totalEndToEndMs = ((System.nanoTime() - runStartNs) / 1_000_000L).coerceAtLeast(0L),
+                    )
                     onCheckpoint?.invoke(currentTaskSnapshot(), context, "FAILED")
                     val failedState = emit(
                         running = false,
@@ -772,10 +866,14 @@ class StepExecutionEngine(
                         finalState = failedState,
                         summary = outcome.detail.ifBlank { "Step '${current.title}' failed." },
                         context = context,
+                        latencyMetrics = context.latencyMetrics,
                     )
                 }
             }
 
+            context.latencyMetrics = context.latencyMetrics.copy(
+                totalEndToEndMs = ((System.nanoTime() - runStartNs) / 1_000_000L).coerceAtLeast(0L),
+            )
             onCheckpoint?.invoke(currentTaskSnapshot(), context, "COMPLETED")
             val doneState = emit(
                 running = false,
@@ -788,9 +886,12 @@ class StepExecutionEngine(
                 finalState = doneState,
                 summary = lastDetail.ifBlank { "Completed ${task.summaryTitle} in ${steps.size} steps." },
                 context = context,
+                latencyMetrics = context.latencyMetrics,
             )
         } catch (ce: CancellationException) {
-            val runningIdx = steps.indexOfFirst { it.status == StepStatus.RUNNING }
+            val runningIdx = steps.indexOfFirst {
+                it.status == StepStatus.RUNNING || it.status == StepStatus.VERIFYING || it.status == StepStatus.WAITING
+            }
             if (runningIdx >= 0) {
                 steps[runningIdx] = steps[runningIdx].copy(
                     status = StepStatus.PENDING,

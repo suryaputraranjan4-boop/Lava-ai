@@ -8,10 +8,15 @@ import java.util.Locale
 
 enum class StepStatus {
     PENDING,
+    READY,
     RUNNING,
+    WAITING,
+    VERIFYING,
     COMPLETED,
     FAILED,
+    BLOCKED,
     SKIPPED,
+    CANCELLED,
 }
 
 enum class StepExecutionMode {
@@ -107,14 +112,116 @@ data class StepExecutionOverlayState(
 ) {
     val totalCount: Int get() = steps.size
     val completedCount: Int get() = steps.count { it.status == StepStatus.COMPLETED || it.status == StepStatus.SKIPPED }
-    val activeStepIndex: Int get() = steps.indexOfFirst { it.status == StepStatus.RUNNING }
+    val activeStepIndex: Int
+        get() = steps.indexOfFirst {
+            it.status == StepStatus.RUNNING || it.status == StepStatus.VERIFYING || it.status == StepStatus.WAITING
+        }
     val hasActiveOrRecentSteps: Boolean get() = steps.isNotEmpty()
 }
 
 sealed interface CommandClassification {
     data object NormalChat : CommandClassification
     data class ActionPlan(val task: PlannedStepTask) : CommandClassification
+    data class NeedsClarification(
+        val question: String,
+        val understoodGoal: String = "",
+        val unavailableAppName: String? = null,
+        val pendingActionKind: String? = null,
+        val pendingQuery: String? = null,
+        val pendingRecipient: String? = null,
+        val pendingMessage: String? = null,
+        val pendingUrl: String? = null,
+    ) : CommandClassification
 }
+
+enum class CommandComplexity {
+    NORMAL_CHAT,
+    SIMPLE,
+    MEDIUM,
+    COMPLEX,
+}
+
+enum class RoutingPath {
+    DIRECT_CHAT,
+    LOCAL_FAST_PATH,
+    AI_PLANNER_PATH,
+    CLARIFICATION_NEEDED,
+}
+
+data class CommandResolutionContext(
+    val lastCommand: String? = null,
+    val lastAppPackage: String? = null,
+    val lastAppLabel: String? = null,
+    val lastQuery: String? = null,
+    val lastRecipient: String? = null,
+    val lastArtifactKey: String? = null,
+    val lastArtifactValue: String? = null,
+    val activeTaskSummary: String? = null,
+    val activeForegroundPackage: String? = null,
+    val activeForegroundLabel: String? = null,
+    val pendingUnavailableApp: String? = null,
+    val pendingClarificationAction: String? = null,
+    val pendingClarificationQuery: String? = null,
+    val pendingClarificationRecipient: String? = null,
+    val pendingClarificationMessage: String? = null,
+    val pendingClarificationUrl: String? = null,
+)
+
+data class NativeAppWebDomainMatch(
+    val appName: String,
+    val candidatePackages: List<String>,
+    val extractedSearchQuery: String? = null,
+    val isHomeOrGenericUrl: Boolean = false,
+)
+
+data class LocalNlpAnalysis(
+    val originalTranscript: String,
+    val normalizedText: String,
+    val resolvedTranscript: String,
+    val clauses: List<String>,
+    val primaryIntent: String,
+    val targetAppLabels: List<String> = emptyList(),
+    val recipient: String? = null,
+    val query: String? = null,
+    val textPayload: String? = null,
+    val contextReferences: List<String> = emptyList(),
+    val unresolvedReferences: List<String> = emptyList(),
+    val hasDependencies: Boolean = false,
+    val needsScreenInteraction: Boolean = false,
+    val hasConsequentialAction: Boolean = false,
+    val hasVerificationRequirement: Boolean = false,
+    val complexityScore: Int = 0,
+    val complexity: CommandComplexity = CommandComplexity.NORMAL_CHAT,
+    val ambiguities: List<String> = emptyList(),
+    val contradictions: List<String> = emptyList(),
+    val missingParameters: List<String> = emptyList(),
+)
+
+data class SemanticValidationIssue(
+    val code: String,
+    val message: String,
+    val isBlocking: Boolean = true,
+)
+
+data class SemanticValidationResult(
+    val isValid: Boolean,
+    val issues: List<SemanticValidationIssue> = emptyList(),
+    val clarificationQuestion: String? = null,
+    val unavailableAppName: String? = null,
+    val pendingActionKind: String? = null,
+    val pendingQuery: String? = null,
+    val pendingRecipient: String? = null,
+    val pendingMessage: String? = null,
+    val pendingUrl: String? = null,
+)
+
+data class CommandRoutingDecision(
+    val complexity: CommandComplexity,
+    val routingPath: RoutingPath,
+    val analysis: LocalNlpAnalysis,
+    val classification: CommandClassification,
+    val validation: SemanticValidationResult,
+)
 
 data class ContaminatedPayloadDetection(
     val rawPayload: String,
@@ -160,9 +267,25 @@ object StepExecutionPlanner {
         "what is", "what are", "what's", "who is", "who was", "why is", "why do", "how does",
         "how do", "how is", "how are", "when is", "when was", "where is", "tell me about",
         "explain ", "describe ", "kya hai", "kaun hai", "kaise hota", "batao ", "samjhao ",
-        "hi", "hello", "hey", "namaste", "good morning", "good night", "good evening",
+        "hi", "hello", "hey", "namaste", "good morning", "good night", "good evening", "good afternoon",
         "thank you", "thanks", "shukriya", "ok", "okay", "hmm", "acha", "theek hai",
     )
+
+    private val pureGreetingPhraseRegex = Regex(
+        """^(?:(?:hey|hi|hello|namaste|hlo|helo|good\s+morning|good\s+afternoon|good\s+evening|good\s+night|how\s+are\s+you|kaise\s+ho|kya\s+haal\s+hai|thank\s+you|thanks|shukriya|bye|goodbye)(?:\s+(?:karo|kijiye|bolo|bol|ji|bhai|yaar|dost|lava))?)+$""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    fun isGreetingOrPureChat(rawInput: String): Boolean {
+        val stripped = stripWakeAndPoliteness(normalizeDevanagariKeywords(rawInput))
+            .trim()
+            .trimEnd('.', '!', ',', '?')
+            .lowercase(Locale.US)
+        if (stripped.isEmpty()) return true
+        if (pureGreetingPhraseRegex.matches(stripped)) return true
+        return conversationalQuestionPrefixes.any { stripped == it || stripped.startsWith("$it ") } &&
+            !containsExplicitActionCue(stripped)
+    }
 
     fun isBrowserAppQueryOrPackage(appQueryOrPackage: String?): Boolean {
         val low = appQueryOrPackage?.trim()?.lowercase(Locale.US).orEmpty()
@@ -186,6 +309,186 @@ object StepExecutionPlanner {
             .trim()
     }
 
+    private val alwaysPresentSystemOrBrowserTokens = setOf(
+        "chrome", "browser", "firefox", "edge", "brave", "opera", "duckduckgo", "samsung internet",
+        "settings", "messages", "sms", "phone", "dialer",
+    )
+
+    private val genericNonAppTargets = setOf(
+        "it", "this", "that", "installed app", "downloaded file", "file", "folder",
+        "link", "page", "website", "site", "chat", "notification", "drawer", "menu",
+        "tab", "video", "photo", "image", "document", "details", "results", "url",
+    )
+
+    fun isBuiltInAlwaysPresentTarget(appQueryOrPackage: String?): Boolean {
+        val low = appQueryOrPackage?.trim()?.lowercase(Locale.US).orEmpty()
+        if (low.isEmpty()) return false
+        return isBrowserAppQueryOrPackage(low) || low in alwaysPresentSystemOrBrowserTokens
+    }
+
+    fun isBrowserExplicitlyConfirmed(rawText: String): Boolean {
+        val low = normalizeDevanagariKeywords(rawText).lowercase(Locale.US)
+        return isBrowserAppQueryOrPackage(low) &&
+            Regex("""\b(?:chrome|browser|web)\b""").containsMatchIn(low)
+    }
+
+    /**
+     * Maps common web URLs/domains (e.g. youtube.com, api.whatsapp.com, instagram.com)
+     * to their native Android app name, candidate packages, and optional extracted search query.
+     */
+    fun matchUrlToNativeApp(rawUrlOrDomain: String?): NativeAppWebDomainMatch? {
+        val trimmed = rawUrlOrDomain?.trim().orEmpty()
+        if (trimmed.isEmpty()) return null
+        val normalized = if (trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) {
+            trimmed
+        } else if (trimmed.contains('.') && !trimmed.contains(' ')) {
+            "https://$trimmed"
+        } else {
+            return null
+        }
+
+        val parsed = runCatching { java.net.URI(normalized) }.getOrNull() ?: return null
+        val rawHost = parsed.host?.lowercase(Locale.US)?.trim().orEmpty()
+        if (rawHost.isEmpty()) return null
+        val host = rawHost.removePrefix("www.").removePrefix("m.").removePrefix("mobile.")
+        val path = parsed.path?.lowercase(Locale.US).orEmpty()
+        val rawQuery = parsed.rawQuery.orEmpty()
+
+        fun queryParam(vararg names: String): String? {
+            if (rawQuery.isBlank()) return null
+            for (pair in rawQuery.split('&')) {
+                val eqIdx = pair.indexOf('=')
+                if (eqIdx <= 0) continue
+                val key = pair.substring(0, eqIdx).lowercase(Locale.US)
+                if (key in names) {
+                    val decoded = runCatching {
+                        java.net.URLDecoder.decode(pair.substring(eqIdx + 1), "UTF-8")
+                    }.getOrDefault(pair.substring(eqIdx + 1)).trim()
+                    if (decoded.isNotEmpty()) return decoded
+                }
+            }
+            return null
+        }
+
+        val isHome = path.isBlank() || path == "/"
+        return when {
+            host == "music.youtube.com" -> NativeAppWebDomainMatch(
+                appName = "YouTube Music",
+                candidatePackages = listOf("com.google.android.apps.youtube.music"),
+                extractedSearchQuery = queryParam("q", "search_query"),
+                isHomeOrGenericUrl = isHome,
+            )
+            host == "youtube.com" || host == "youtu.be" -> NativeAppWebDomainMatch(
+                appName = "YouTube",
+                candidatePackages = listOf("com.google.android.youtube"),
+                extractedSearchQuery = if (path.contains("results") || path.contains("search")) {
+                    queryParam("search_query", "q")
+                } else {
+                    queryParam("search_query")
+                },
+                isHomeOrGenericUrl = isHome || path == "/results",
+            )
+            host == "whatsapp.com" || host == "web.whatsapp.com" ||
+                host == "api.whatsapp.com" || host == "wa.me" -> NativeAppWebDomainMatch(
+                appName = "WhatsApp",
+                candidatePackages = listOf("com.whatsapp", "com.whatsapp.w4b"),
+                isHomeOrGenericUrl = true,
+            )
+            host == "instagram.com" -> NativeAppWebDomainMatch(
+                appName = "Instagram",
+                candidatePackages = listOf("com.instagram.android"),
+                isHomeOrGenericUrl = isHome,
+            )
+            host == "spotify.com" || host == "open.spotify.com" -> {
+                val spotifyQuery = if (path.startsWith("/search/")) {
+                    runCatching {
+                        java.net.URLDecoder.decode(path.removePrefix("/search/").trim('/'), "UTF-8")
+                    }.getOrNull()?.takeIf { it.isNotBlank() }
+                } else {
+                    queryParam("q")
+                }
+                NativeAppWebDomainMatch(
+                    appName = "Spotify",
+                    candidatePackages = listOf("com.spotify.music"),
+                    extractedSearchQuery = spotifyQuery,
+                    isHomeOrGenericUrl = isHome || path.startsWith("/search"),
+                )
+            }
+            host == "maps.google.com" || (host.startsWith("google.") && path.startsWith("/maps")) -> NativeAppWebDomainMatch(
+                appName = "Google Maps",
+                candidatePackages = listOf("com.google.android.apps.maps"),
+                extractedSearchQuery = queryParam("q", "query"),
+                isHomeOrGenericUrl = isHome || path.startsWith("/maps/search"),
+            )
+            host == "play.google.com" -> NativeAppWebDomainMatch(
+                appName = "Play Store",
+                candidatePackages = listOf("com.android.vending"),
+                extractedSearchQuery = queryParam("q"),
+                isHomeOrGenericUrl = isHome || path.contains("/search"),
+            )
+            host == "mail.google.com" -> NativeAppWebDomainMatch(
+                appName = "Gmail",
+                candidatePackages = listOf("com.google.android.gm"),
+                isHomeOrGenericUrl = isHome,
+            )
+            host == "drive.google.com" -> NativeAppWebDomainMatch(
+                appName = "Google Drive",
+                candidatePackages = listOf("com.google.android.apps.docs"),
+                isHomeOrGenericUrl = isHome,
+            )
+            host == "t.me" || host == "telegram.org" || host == "web.telegram.org" -> NativeAppWebDomainMatch(
+                appName = "Telegram",
+                candidatePackages = listOf("org.telegram.messenger", "org.thunderdog.challegram"),
+                isHomeOrGenericUrl = isHome,
+            )
+            host == "facebook.com" -> NativeAppWebDomainMatch(
+                appName = "Facebook",
+                candidatePackages = listOf("com.facebook.katana", "com.facebook.lite"),
+                isHomeOrGenericUrl = isHome,
+            )
+            host == "twitter.com" || host == "x.com" -> NativeAppWebDomainMatch(
+                appName = "X",
+                candidatePackages = listOf("com.twitter.android"),
+                extractedSearchQuery = queryParam("q"),
+                isHomeOrGenericUrl = isHome,
+            )
+            host == "snapchat.com" -> NativeAppWebDomainMatch(
+                appName = "Snapchat",
+                candidatePackages = listOf("com.snapchat.android"),
+                isHomeOrGenericUrl = isHome,
+            )
+            host == "amazon.in" || host == "amazon.com" -> NativeAppWebDomainMatch(
+                appName = "Amazon",
+                candidatePackages = listOf("in.amazon.mShop.android.shopping", "com.amazon.mShop.android.shopping"),
+                extractedSearchQuery = queryParam("k", "field-keywords"),
+                isHomeOrGenericUrl = isHome || path == "/s",
+            )
+            host == "flipkart.com" -> NativeAppWebDomainMatch(
+                appName = "Flipkart",
+                candidatePackages = listOf("com.flipkart.android"),
+                extractedSearchQuery = queryParam("q"),
+                isHomeOrGenericUrl = isHome || path == "/search",
+            )
+            else -> null
+        }
+    }
+
+    fun buildUnavailableAppClarificationQuestion(
+        appName: String,
+        actionKind: String = "OPEN_APP",
+        query: String? = null,
+    ): String {
+        val cleanApp = cleanAppNameQuery(appName).ifBlank { appName }
+        return when {
+            cleanApp.equals("WhatsApp", ignoreCase = true) || actionKind == "WHATSAPP_MESSAGE" ->
+                "WhatsApp aapke mobile me available nahi hai. Kya main isse Chrome browser me open kar du, ya SMS app se message bhej du?"
+            !query.isNullOrBlank() ->
+                "$cleanApp aapke mobile me available nahi hai. Kya main \"$query\" ko Chrome browser me search kar du, ya kisi aur installed app me?"
+            else ->
+                "$cleanApp aapke mobile me available nahi hai. Kya main isse Chrome browser me open kar du, ya koi aur installed app kholu?"
+        }
+    }
+
     fun resolveInstalledApp(query: String?, installedApps: List<InstalledAppInfo>): InstalledAppInfo? {
         val raw = cleanAppNameQuery(query.orEmpty())
         if (raw.isEmpty()) return null
@@ -195,11 +498,19 @@ object StepExecutionPlanner {
         installedApps.firstOrNull { it.packageName.equals(raw, ignoreCase = true) }?.let { return it }
         installedApps.firstOrNull { it.label.equals(raw, ignoreCase = true) }?.let { return it }
 
+        matchUrlToNativeApp(raw)?.let { domainMatch ->
+            domainMatch.candidatePackages.forEach { pkg ->
+                installedApps.firstOrNull { it.packageName.equals(pkg, ignoreCase = true) }?.let { return it }
+            }
+            installedApps.firstOrNull { it.label.equals(domainMatch.appName, ignoreCase = true) }?.let { return it }
+        }
+
         val aliasMap = mapOf(
             "whatsapp" to listOf("whatsapp", "com.whatsapp", "com.whatsapp.w4b"),
-            "wa" to listOf("whatsapp", "com.whatsapp"),
+            "wa" to listOf("whatsapp", "com.whatsapp", "com.whatsapp.w4b"),
             "youtube" to listOf("youtube", "com.google.android.youtube"),
             "yt" to listOf("youtube", "com.google.android.youtube"),
+            "youtube music" to listOf("youtube music", "com.google.android.apps.youtube.music"),
             "chrome" to listOf("chrome", "com.android.chrome"),
             "settings" to listOf("settings", "com.android.settings"),
             "spotify" to listOf("spotify", "com.spotify.music"),
@@ -218,6 +529,16 @@ object StepExecutionPlanner {
             "gallery" to listOf("gallery", "photos", "google photos", "com.google.android.apps.photos"),
             "photos" to listOf("photos", "google photos", "gallery", "com.google.android.apps.photos"),
             "files" to listOf("files", "com.google.android.apps.nbu.files"),
+            "telegram" to listOf("telegram", "org.telegram.messenger", "org.thunderdog.challegram"),
+            "snapchat" to listOf("snapchat", "com.snapchat.android"),
+            "facebook" to listOf("facebook", "com.facebook.katana", "com.facebook.lite"),
+            "fb" to listOf("facebook", "com.facebook.katana", "com.facebook.lite"),
+            "amazon" to listOf("amazon", "in.amazon.mShop.android.shopping", "com.amazon.mShop.android.shopping"),
+            "flipkart" to listOf("flipkart", "com.flipkart.android"),
+            "netflix" to listOf("netflix", "com.netflix.mediaclient"),
+            "discord" to listOf("discord", "com.discord"),
+            "twitter" to listOf("x", "twitter", "com.twitter.android"),
+            "x" to listOf("x", "twitter", "com.twitter.android"),
         )
         aliasMap[q]?.forEach { target ->
             installedApps.firstOrNull {
@@ -241,23 +562,64 @@ object StepExecutionPlanner {
     }
 
     /**
-     * Prevents an AI tool call from opening Chrome/any browser when the user's latest command
-     * explicitly asked for an installed non-browser native app (e.g. YouTube, Spotify, Amazon).
+     * Prevents an AI tool call (OpenApp, TypeText URL, or VisualInteract targeting Chrome) from
+     * opening/typing in Chrome or any browser when the user's latest command targets an installed
+     * non-browser native app (or one already open in foreground).
      */
     fun guardAgainstUnrequestedBrowserRedirect(
         command: LavaCommand,
         lastUserText: String?,
         installedApps: List<InstalledAppInfo>,
+        context: CommandResolutionContext = CommandResolutionContext(),
     ): LavaCommand {
-        if (command !is LavaCommand.OpenApp) return command
-        val targetsBrowser = isBrowserAppQueryOrPackage(command.packageName) ||
-            isBrowserAppQueryOrPackage(command.appLabel)
-        if (!targetsBrowser) return command
-
         val userText = lastUserText?.trim().orEmpty()
-        if (userText.isEmpty()) return command
         val userLow = normalizeDevanagariKeywords(userText).lowercase(Locale.US)
-        if (isBrowserAppQueryOrPackage(userLow)) return command
+
+        // Guard TypeText trying to type a native domain (e.g. "youtube.com", "web.whatsapp.com") into Chrome
+        if (command is LavaCommand.TypeText) {
+            val domainMatch = matchUrlToNativeApp(command.text)
+            if (domainMatch != null) {
+                val nativeApp = resolveInstalledApp(domainMatch.appName, installedApps)
+                    ?: domainMatch.candidatePackages.firstNotNullOfOrNull { resolveInstalledApp(it, installedApps) }
+                if (nativeApp != null) {
+                    return LavaCommand.OpenApp(packageName = nativeApp.packageName, appLabel = nativeApp.label)
+                }
+            }
+            return command
+        }
+
+        val isBrowserOpenCmd = command is LavaCommand.OpenApp &&
+            (isBrowserAppQueryOrPackage(command.packageName) || isBrowserAppQueryOrPackage(command.appLabel))
+        val isBrowserVisualGoal = command is LavaCommand.VisualInteract &&
+            isBrowserAppQueryOrPackage(command.goal)
+
+        if (!isBrowserOpenCmd && !isBrowserVisualGoal) return command
+
+        // Check if user's command mentioned a native domain (youtube.com / whatsapp.com) that IS installed -> never Chrome!
+        val mentionedUrl = urlRegex.find(userText)?.value
+        val urlNativeMatch = mentionedUrl?.let { matchUrlToNativeApp(it) }
+        if (urlNativeMatch != null) {
+            val nativeApp = resolveInstalledApp(urlNativeMatch.appName, installedApps)
+                ?: urlNativeMatch.candidatePackages.firstNotNullOfOrNull { resolveInstalledApp(it, installedApps) }
+            if (nativeApp != null) {
+                return LavaCommand.OpenApp(packageName = nativeApp.packageName, appLabel = nativeApp.label)
+            }
+        }
+
+        // Allow browser only if user explicitly asked for browser AND isn't targeting an unavailable-app fallback
+        if (userLow.isNotEmpty() && isBrowserAppQueryOrPackage(userLow)) {
+            return command
+        }
+        if (userLow.isEmpty()) return command
+
+        // Check foreground active app when user uses contextual reference ("isme", "usme", "ispe")
+        val fgPkg = context.activeForegroundPackage?.takeIf { !isBrowserAppQueryOrPackage(it) }
+        if (fgPkg != null && Regex("""\b(?:isme|ismein|ispe|usme|usmein|uspe|in\s+it|inside\s+it)\b""").containsMatchIn(userLow)) {
+            val fgLabel = context.activeForegroundLabel
+                ?: installedApps.firstOrNull { it.packageName == fgPkg }?.label
+                ?: fgPkg
+            return LavaCommand.OpenApp(packageName = fgPkg, appLabel = fgLabel)
+        }
 
         val classified = classify(userText, installedApps)
         if (classified is CommandClassification.ActionPlan) {
@@ -283,6 +645,19 @@ object StepExecutionPlanner {
             val app = matchedNativeApps.first()
             return LavaCommand.OpenApp(packageName = app.packageName, appLabel = app.label)
         }
+
+        val aliasCandidates = listOf(
+            "youtube", "whatsapp", "instagram", "spotify", "telegram",
+            "snapchat", "gmail", "maps", "play store", "facebook",
+        )
+        for (alias in aliasCandidates) {
+            if (Regex("""\b${Regex.escape(alias)}\b""").containsMatchIn(userLow)) {
+                resolveInstalledApp(alias, installedApps)?.let { nativeApp ->
+                    return LavaCommand.OpenApp(packageName = nativeApp.packageName, appLabel = nativeApp.label)
+                }
+            }
+        }
+
         return command
     }
 
@@ -308,10 +683,9 @@ object StepExecutionPlanner {
         if (normalized.isEmpty()) return CommandClassification.NormalChat
         val lower = normalized.lowercase(Locale.US)
 
-        // Quick guard: pure greetings / open-ended questions without action verbs stay NormalChat.
-        if (conversationalQuestionPrefixes.any { lower == it || lower.startsWith("$it ") } &&
-            !containsExplicitActionCue(lower)
-        ) {
+        // Quick guard: greetings (including Hinglish "Hello karo", "Namaste karo") and pure conversational
+        // questions without concrete device/app targets NEVER trigger accent imitation or device tasks.
+        if (isGreetingOrPureChat(trimmed)) {
             return CommandClassification.NormalChat
         }
 
@@ -421,9 +795,7 @@ object StepExecutionPlanner {
         val normalized = stripWakeAndPoliteness(normalizeDevanagariKeywords(trimmed))
         val lower = normalized.lowercase(Locale.US)
 
-        if (conversationalQuestionPrefixes.any { lower == it || lower.startsWith("$it ") } &&
-            !containsExplicitActionCue(lower)
-        ) {
+        if (isGreetingOrPureChat(trimmed)) {
             return false
         }
         if (containsExplicitActionCue(lower)) return true
@@ -840,15 +1212,57 @@ object StepExecutionPlanner {
             )
         }
 
-        // F. Open URL directly
+        // F. Open URL directly (ALWAYS redirect native-app domains like youtube.com/whatsapp.com to native app when installed!)
         val urlFound = urlRegex.find(clean)?.value
-        if (urlFound != null && (lower.contains("open") || lower.contains("kholo") || lower.contains("go to") || lower.contains("visit"))) {
+        if (urlFound != null && (lower.contains("open") || lower.contains("kholo") || lower.contains("khol") || lower.contains("go to") || lower.contains("visit") || !lower.contains("search"))) {
             val normalizedUrl = if (urlFound.startsWith("http://", ignoreCase = true) || urlFound.startsWith("https://", ignoreCase = true)) {
                 urlFound
             } else {
                 "https://$urlFound"
             }
             val explicitApp = extractExplicitAppInUrlCommand(clean)
+            val domainMatch = matchUrlToNativeApp(normalizedUrl)
+            if (domainMatch != null) {
+                val resolvedNative = resolveInstalledApp(domainMatch.appName, installedApps)
+                    ?: domainMatch.candidatePackages.firstNotNullOfOrNull { resolveInstalledApp(it, installedApps) }
+                if (resolvedNative != null) {
+                    val searchQuery = domainMatch.extractedSearchQuery
+                    if (!searchQuery.isNullOrBlank()) {
+                        return buildSearchActionSteps(
+                            appQuery = resolvedNative.label,
+                            resolvedApp = resolvedNative,
+                            query = searchQuery,
+                            includeOpenAppStep = false,
+                        )
+                    }
+                    if (domainMatch.isHomeOrGenericUrl) {
+                        return listOf(
+                            ExecutionStep(
+                                id = "s_open_native_from_url",
+                                index = 1,
+                                title = "Open ${resolvedNative.label}",
+                                actionKind = StepActionKind.OPEN_APP,
+                                mode = StepExecutionMode.DIRECT,
+                                detail = "Use installed native app instead of Chrome URL",
+                                targetAppQuery = resolvedNative.label,
+                                targetPackage = resolvedNative.packageName,
+                            )
+                        )
+                    }
+                    return listOf(
+                        ExecutionStep(
+                            id = "s_open_native_deeplink",
+                            index = 1,
+                            title = "Open in ${resolvedNative.label}",
+                            actionKind = StepActionKind.OPEN_URL,
+                            mode = StepExecutionMode.DIRECT,
+                            targetAppQuery = resolvedNative.label,
+                            targetPackage = resolvedNative.packageName,
+                            url = normalizedUrl,
+                        )
+                    )
+                }
+            }
             val resolved = resolveInstalledApp(explicitApp, installedApps)
             return listOf(
                 ExecutionStep(
@@ -2045,9 +2459,35 @@ object StepExecutionPlanner {
     }
 
     private fun parseAppSearchSteps(clean: String, installedApps: List<InstalledAppInfo>): List<ExecutionStep>? {
+        // Hinglish already-open state + search: "(Mera) YouTube open/khula hai usme/isme <Query> search karo"
+        val hiAlreadyOpenAndSearch = Regex(
+            """^(?:(?:mera|my)\s+)?([A-Za-z0-9._\s]{2,32}?)\s+(?:app\s+)?(?:is\s+)?(?:already\s+)?(?:open|khula|chalu)\s*(?:hai|ho\s+gaya|h)?\s*[,;]?\s*(?:usme|usmein|isme|ismein|uspe|ispe|there|and|then)?\s*(.+?)\s+(?:search|find|dhoondh|dhundh)\s*(?:kar\s+dena|kar\s+do|karo|kar)?$""",
+            RegexOption.IGNORE_CASE,
+        ).matchEntire(clean)
+        if (hiAlreadyOpenAndSearch != null) {
+            val app = cleanAppNameQuery(hiAlreadyOpenAndSearch.groupValues[1])
+            val query = hiAlreadyOpenAndSearch.groupValues[2].trim().trimEnd('.', '!')
+            if (!containsTrailingActionBoundary(query)) {
+                return buildSearchActionSteps(app, resolveInstalledApp(app, installedApps), query, includeOpenAppStep = false)
+            }
+        }
+
+        // English already-open state + search: "YouTube is (already) open, search <Query>"
+        val enAlreadyOpenAndSearch = Regex(
+            """^(?:my\s+)?([A-Za-z0-9._\s]{2,32}?)\s+(?:app\s+)?is\s+(?:already\s+)?open\s*[,;]?\s*(?:and\s+|then\s+|there\s+)?(?:please\s+)?(?:search|find)\s+(?:for\s+)?(.+)$""",
+            RegexOption.IGNORE_CASE,
+        ).matchEntire(clean)
+        if (enAlreadyOpenAndSearch != null) {
+            val app = cleanAppNameQuery(enAlreadyOpenAndSearch.groupValues[1])
+            val query = enAlreadyOpenAndSearch.groupValues[2].trim().trimEnd('.', '!')
+            if (!containsTrailingActionBoundary(query)) {
+                return buildSearchActionSteps(app, resolveInstalledApp(app, installedApps), query, includeOpenAppStep = false)
+            }
+        }
+
         // Hinglish multi-clause: "<App> khol ke/khol do/khol bhai/kholo/khol/open karo aur <Query> search karo/kar/kar dena"
         val hiOpenAndSearch = Regex(
-            """^([A-Za-z0-9\s]{2,32}?)\s+(?:khol\s*ke|khol\s+do|kholkar|khol\s+(?:bhai|yaar)|kholo|khol|open\s+kar(?:o|na|do)?|chalu\s+karo)\s+(?:(?:aur|and|phir|fir|then)\s+)?(.+?)\s+(?:search|find|dhoondh|dhundh)\s*(?:kar\s+dena|kar\s+do|karo|kar)?$""",
+            """^([A-Za-z0-9._\s]{2,32}?)\s+(?:khol\s*ke|khol\s+do|kholkar|khol\s+(?:bhai|yaar)|kholo|khol|open\s+kar(?:o|na|do)?|chalu\s+karo)\s+(?:(?:aur|and|phir|fir|then)\s+)?(.+?)\s+(?:search|find|dhoondh|dhundh)\s*(?:kar\s+dena|kar\s+do|karo|kar)?$""",
             RegexOption.IGNORE_CASE,
         ).matchEntire(clean)
         if (hiOpenAndSearch != null) {
@@ -2060,7 +2500,7 @@ object StepExecutionPlanner {
 
         // Hinglish: "<App> par/pe/mein <Query> search karo/kar/kar dena"
         val hiAppSearch = Regex(
-            """^([A-Za-z0-9\s]{2,32}?)\s+(?:par|pe|mein|me)\s+(.+?)\s+(?:search|find|dhoondh|dhundh)\s*(?:karo|kar\s+do|kar\s+dena|kar)?$""",
+            """^([A-Za-z0-9._\s]{2,32}?)\s+(?:par|pe|mein|me)\s+(.+?)\s+(?:search|find|dhoondh|dhundh)\s*(?:karo|kar\s+do|kar\s+dena|kar)?$""",
             RegexOption.IGNORE_CASE,
         ).matchEntire(clean)
         if (hiAppSearch != null) {
@@ -2073,7 +2513,7 @@ object StepExecutionPlanner {
 
         // Hinglish reversed: "<App> par/pe/mein search karo <Query>"
         val hiAppSearchAfter = Regex(
-            """^([A-Za-z0-9\s]{2,32}?)\s+(?:par|pe|mein|me)\s+(?:search|find)\s+(?:karo|kar\s+do|kar\s+dena|kar)\s+(.+)$""",
+            """^([A-Za-z0-9._\s]{2,32}?)\s+(?:par|pe|mein|me)\s+(?:search|find)\s+(?:karo|kar\s+do|kar\s+dena|kar)\s+(.+)$""",
             RegexOption.IGNORE_CASE,
         ).matchEntire(clean)
         if (hiAppSearchAfter != null) {
@@ -2086,7 +2526,7 @@ object StepExecutionPlanner {
 
         // English: "Open <App> and/then/, search <Query>"
         val enOpenAndSearch = Regex(
-            """^(?:please\s+)?(?:open|launch)\s+([A-Za-z0-9\s]{2,32}?)(?:\s+(?:and|then)\s+|\s*,\s*)(?:search|find)\s+(?:for\s+)?(.+)$""",
+            """^(?:please\s+)?(?:open|launch)\s+([A-Za-z0-9._\s]{2,32}?)(?:\s+(?:and|then)\s+|\s*,\s*)(?:search|find)\s+(?:for\s+)?(.+)$""",
             RegexOption.IGNORE_CASE,
         ).matchEntire(clean)
         if (enOpenAndSearch != null) {
@@ -2113,7 +2553,7 @@ object StepExecutionPlanner {
         // English: "Search <Query> on/in <App>" — ONLY when <App> actually resolves to a real app
         // (prevents queries like "search for a tutorial video on Android Jetpack Compose" from misparsing the topic as an app name!)
         val enAppSearch = Regex(
-            """^(?:please\s+)?(?:search|find)\s+(?:for\s+)?(.+?)\s+(?:on|in)\s+([A-Za-z0-9\s]{2,32})$""",
+            """^(?:please\s+)?(?:search|find)\s+(?:for\s+)?(.+?)\s+(?:on|in)\s+([A-Za-z0-9._\s]{2,32})$""",
             RegexOption.IGNORE_CASE,
         ).matchEntire(clean)
         if (enAppSearch != null) {
@@ -2134,9 +2574,11 @@ object StepExecutionPlanner {
         query: String,
         includeOpenAppStep: Boolean,
     ): List<ExecutionStep> {
-        val label = resolvedApp?.label ?: appQuery
+        val domainMatch = matchUrlToNativeApp(appQuery)
+        val normalizedLabel = domainMatch?.appName ?: appQuery
+        val label = resolvedApp?.label ?: normalizedLabel
         val pkg = resolvedApp?.packageName
-        val isBrowser = isBrowserAppQueryOrPackage(pkg ?: appQuery)
+        val isBrowser = isBrowserAppQueryOrPackage(pkg ?: normalizedLabel)
         val steps = mutableListOf<ExecutionStep>()
 
         // Shortest possible direct step: NEVER prepend a redundant OPEN_APP step before direct search!
@@ -2181,6 +2623,23 @@ object StepExecutionPlanner {
     }
 
     private fun parseOpenAppSteps(clean: String, installedApps: List<InstalledAppInfo>): List<ExecutionStep>? {
+        val alreadyOpen = Regex("""^(?:(?:mera|my)\s+)?([A-Za-z0-9][A-Za-z0-9\s._-]{1,32}?)\s+(?:app\s+)?(?:is\s+)?(?:already\s+)?(?:open|khula|chalu)\s*(?:hai|ho\s+gaya|h)?$""", RegexOption.IGNORE_CASE)
+            .matchEntire(clean)
+        if (alreadyOpen != null) {
+            val app = cleanAppNameQuery(alreadyOpen.groupValues[1])
+            val resolved = resolveInstalledApp(app, installedApps)
+            return listOf(
+                ExecutionStep(
+                    id = "s_open_app",
+                    index = 1,
+                    title = "Open ${resolved?.label ?: app}",
+                    actionKind = StepActionKind.OPEN_APP,
+                    mode = StepExecutionMode.DIRECT,
+                    targetAppQuery = resolved?.label ?: app,
+                    targetPackage = resolved?.packageName,
+                )
+            )
+        }
         val hi = Regex("""^([A-Za-z0-9][A-Za-z0-9\s._-]{1,32}?)\s+(?:khol\s+do|khol\s+(?:bhai|yaar)|kholo|khol|open\s+kar(?:o|na|do)?|chalu\s+karo)$""", RegexOption.IGNORE_CASE)
             .matchEntire(clean)
         if (hi != null) {
@@ -2439,6 +2898,8 @@ object StepExecutionPlanner {
     private fun extractExplicitAppInUrlCommand(clean: String): String? {
         val m = Regex("""\b(?:in|on|using)\s+(chrome|firefox|brave|edge|samsung internet|browser)\b""", RegexOption.IGNORE_CASE)
             .find(clean)
+            ?: Regex("""^(?:in\s+)?(chrome|firefox|brave|edge|samsung internet|browser)\s+(?:par|pe|mein|me)\b""", RegexOption.IGNORE_CASE)
+                .find(clean)
         return m?.groupValues?.getOrNull(1)?.trim()
     }
 
@@ -2463,5 +2924,614 @@ object StepExecutionPlanner {
     private fun buildTaskTitle(normalized: String, steps: List<ExecutionStep>): String {
         val first = steps.firstOrNull()?.title ?: "Task"
         return if (steps.size == 1) first else normalized.take(38)
+    }
+
+    /**
+     * Resolves anaphoric Hinglish/English references ("uske andar", "usme", "isme", "ispe",
+     * "jo pehle bola tha", "wahi karna") and follow-up answers after an unavailable-app
+     * clarification prompt using [CommandResolutionContext], while NEVER overwriting [rawTranscript].
+     */
+    fun resolveCommandContext(
+        rawTranscript: String,
+        installedApps: List<InstalledAppInfo>,
+        context: CommandResolutionContext,
+    ): Triple<String, List<String>, List<String>> {
+        val normalized = stripWakeAndPoliteness(normalizeDevanagariKeywords(rawTranscript))
+        val lower = normalized.lowercase(Locale.US)
+        val resolvedRefs = mutableListOf<String>()
+        val unresolvedRefs = mutableListOf<String>()
+        var working = normalized
+
+        // Case 0: Pending unavailable-app clarification follow-up ("Haan Chrome me kar do", "Browser me kholo",
+        // "SMS se bhej do", "YouTube me kar do")
+        val pendingApp = context.pendingUnavailableApp?.takeIf { it.isNotBlank() }
+        if (pendingApp != null) {
+            val isBrowserReply = isBrowserExplicitlyConfirmed(working) ||
+                Regex("""^(?:haan|ha|yes|yeah|ok|okay|theek\s+hai|kar\s+do|khol\s+do|browsing|browser\s+me(?:in)?|chrome\s+me(?:in)?)(?:\s+(?:browser|chrome|kar\s+do|khol\s+do|search\s+kar\s+do|open\s+kar\s+do))?$""", RegexOption.IGNORE_CASE)
+                    .matches(lower.trim('.', '!'))
+            if (isBrowserReply) {
+                val browserName = resolveInstalledApp("Chrome", installedApps)?.label ?: "Chrome"
+                val rewritten = when (context.pendingClarificationAction) {
+                    "SEARCH" -> {
+                        val q = context.pendingClarificationQuery.orEmpty().ifBlank { pendingApp }
+                        "$browserName par $q search karo"
+                    }
+                    "WHATSAPP_MESSAGE" -> "$browserName par https://web.whatsapp.com kholo"
+                    "OPEN_URL" -> {
+                        val url = context.pendingClarificationUrl.orEmpty()
+                        if (url.isNotBlank()) "$browserName par $url kholo" else "$browserName par $pendingApp search karo"
+                    }
+                    else -> "$browserName par $pendingApp search karo"
+                }
+                resolvedRefs.add("clarification_browser:$pendingApp")
+                return Triple(rewritten, resolvedRefs, unresolvedRefs)
+            }
+
+            if (context.pendingClarificationAction == "WHATSAPP_MESSAGE" &&
+                Regex("""\b(?:sms|messages?|text\s+message)\b""", RegexOption.IGNORE_CASE).containsMatchIn(lower)
+            ) {
+                val recip = context.pendingClarificationRecipient.orEmpty()
+                val msg = context.pendingClarificationMessage.orEmpty().ifBlank { "Hi" }
+                if (recip.isNotBlank()) {
+                    resolvedRefs.add("clarification_sms:$recip")
+                    return Triple("$recip ko SMS par message bhejo: $msg", resolvedRefs, unresolvedRefs)
+                }
+            }
+
+            // Alternative installed app mentioned by user (e.g. "YouTube me kar do" / "Spotify")
+            val altApp = installedApps.firstOrNull { app ->
+                val lbl = app.label.trim()
+                lbl.length >= 3 && !isBrowserAppQueryOrPackage(app.packageName) &&
+                    Regex("""\b${Regex.escape(lbl.lowercase(Locale.US))}\b""").containsMatchIn(lower)
+            }
+            if (altApp != null) {
+                val q = context.pendingClarificationQuery
+                val rewritten = if (!q.isNullOrBlank()) {
+                    "${altApp.label} par $q search karo"
+                } else {
+                    "Open ${altApp.label}"
+                }
+                resolvedRefs.add("clarification_alt_app:${altApp.label}")
+                return Triple(rewritten, resolvedRefs, unresolvedRefs)
+            }
+        }
+
+        // Case 1: Replay prior spoken command ("jo pehle bola tha", "wahi karna", "repeat that", "do it again")
+        val replayRegex = Regex(
+            """\b(?:jo\s+pehle\s+bola\s+tha|pehle\s+bola\s+tha|wahi\s+karna|wahi\s+karo|same\s+thing|do\s+(?:it|that)\s+again|repeat\s+that)\b""",
+            RegexOption.IGNORE_CASE,
+        )
+        if (replayRegex.containsMatchIn(lower)) {
+            val prev = context.lastCommand?.trim().orEmpty()
+            if (prev.isNotEmpty() && !replayRegex.containsMatchIn(prev.lowercase(Locale.US))) {
+                resolvedRefs.add("prior_command:$prev")
+                working = prev
+            } else {
+                unresolvedRefs.add("prior_command")
+            }
+        }
+
+        // Case 2: Reference to currently-open foreground app or prior app ("uske andar", "usme", "isme", "ispe", "in it")
+        val appRefRegex = Regex(
+            """^(?:ab\s+|phir\s+)?(uske\s+andar|usme|usmein|uspe|isme|ismein|ispe|is\s+app\s+(?:me|mein|par|pe)|inside\s+it|in\s+it|there)\s+(.+)$""",
+            RegexOption.IGNORE_CASE,
+        )
+        val appRefMatch = appRefRegex.matchEntire(working)
+        if (appRefMatch != null) {
+            val refToken = appRefMatch.groupValues[1].lowercase(Locale.US)
+            val tail = appRefMatch.groupValues[2].trim()
+            val fgApp = context.activeForegroundLabel?.takeIf { it.isNotBlank() }
+                ?: context.activeForegroundPackage?.let { pkg -> installedApps.firstOrNull { it.packageName == pkg }?.label }
+            val lastApp = context.lastAppLabel?.takeIf { it.isNotBlank() }
+                ?: context.lastAppPackage?.let { pkg -> installedApps.firstOrNull { it.packageName == pkg }?.label }
+            val prefersForeground = refToken.startsWith("is")
+            val resolvedApp = if (prefersForeground) (fgApp ?: lastApp) else (lastApp ?: fgApp)
+            if (!resolvedApp.isNullOrBlank()) {
+                resolvedRefs.add("prior_app:$resolvedApp")
+                working = "$resolvedApp par $tail"
+            } else {
+                unresolvedRefs.add("prior_app")
+            }
+        }
+
+        // Case 3: Pronoun recipient ("usko message bhejo", "use call karo")
+        val recipientPronounRegex = Regex("""^(usko|usse|use|him|her)\s+ko?\s*(message|msg|call|fone|phone)\b""", RegexOption.IGNORE_CASE)
+        if (recipientPronounRegex.containsMatchIn(working)) {
+            val prevRecip = context.lastRecipient?.trim().orEmpty()
+            if (prevRecip.isNotEmpty()) {
+                resolvedRefs.add("prior_recipient:$prevRecip")
+                working = working.replace(Regex("""^(?:usko|usse|use|him|her)\s+""", RegexOption.IGNORE_CASE), "$prevRecip ko ")
+            } else {
+                unresolvedRefs.add("prior_recipient")
+            }
+        }
+
+        return Triple(working, resolvedRefs, unresolvedRefs)
+    }
+
+    /**
+     * Compact, fast (<2ms) Local NLP Analysis preserving [LocalNlpAnalysis.originalTranscript] untouched.
+     */
+    fun analyzeLocally(
+        rawTranscript: String,
+        installedApps: List<InstalledAppInfo> = emptyList(),
+        context: CommandResolutionContext = CommandResolutionContext(),
+    ): LocalNlpAnalysis {
+        val trimmed = rawTranscript.trim()
+        val normalized = stripWakeAndPoliteness(normalizeDevanagariKeywords(trimmed))
+        if (trimmed.isEmpty() || isGreetingOrPureChat(trimmed)) {
+            return LocalNlpAnalysis(
+                originalTranscript = rawTranscript,
+                normalizedText = normalized,
+                resolvedTranscript = normalized,
+                clauses = emptyList(),
+                primaryIntent = "chat",
+                complexity = CommandComplexity.NORMAL_CHAT,
+            )
+        }
+
+        val (resolvedText, resolvedRefs, unresolvedRefs) = resolveCommandContext(trimmed, installedApps, context)
+        val clauses = splitIntoActionClauses(resolvedText).ifEmpty { listOf(resolvedText) }
+        val resolvedLower = resolvedText.lowercase(Locale.US)
+
+        val matchedApps = installedApps.asSequence()
+            .filter { app ->
+                val label = app.label.trim().lowercase(Locale.US)
+                label.length >= 3 && Regex("""\b${Regex.escape(label)}\b""").containsMatchIn(resolvedLower)
+            }
+            .map { it.label }
+            .distinct()
+            .toList()
+
+        val contradictions = detectContradictions(resolvedLower)
+        val missingParams = detectMissingParameters(resolvedLower, resolvedRefs)
+        val classifiedLocal = classify(resolvedText, installedApps)
+        val steps = (classifiedLocal as? CommandClassification.ActionPlan)?.task?.steps.orEmpty()
+
+        val needsScreenInteraction = steps.any { it.mode == StepExecutionMode.ACCESSIBILITY_UI } ||
+            Regex("""\b(?:tap|click|scroll|type|first\s+video|pehla|check\s+karna)\b""", RegexOption.IGNORE_CASE)
+                .containsMatchIn(resolvedLower)
+        val hasConsequential = steps.any { it.requiresConfirmation || it.actionKind == StepActionKind.USER_CONFIRMATION_GATE } ||
+            Regex("""\b(?:delete|wipe|pay|payment|transfer\s+money|publish|submit)\b""", RegexOption.IGNORE_CASE)
+                .containsMatchIn(resolvedLower)
+        val hasVerification = steps.any { it.verificationRequirement.isNotBlank() || it.actionKind == StepActionKind.WAIT_FOR_CONDITION || it.actionKind == StepActionKind.WAIT_FOR_OPERATION } ||
+            Regex("""\b(?:verify|check|confirm|wait\s+until|jab\s+.+\s+tab)\b""", RegexOption.IGNORE_CASE)
+                .containsMatchIn(resolvedLower)
+        val hasDependencies = steps.any { it.dependencies.isNotEmpty() } || clauses.size >= 2
+
+        val ambiguities = mutableListOf<String>()
+        if (unresolvedRefs.isNotEmpty()) {
+            ambiguities.add("Unresolved reference: ${unresolvedRefs.joinToString()}")
+        }
+        val explicitlyMentionsOtherAppWord = Regex(
+            """^(?:open|launch)\s+([A-Za-z0-9]{3,24})$""",
+            RegexOption.IGNORE_CASE,
+        ).matchEntire(resolvedText)?.let { m ->
+            val candidate = m.groupValues[1]
+            installedApps.isNotEmpty() &&
+                resolveInstalledApp(candidate, installedApps) == null &&
+                candidate.lowercase(Locale.US) !in genericNonAppTargets &&
+                !isBuiltInAlwaysPresentTarget(candidate)
+        } ?: false
+        if (explicitlyMentionsOtherAppWord) {
+            missingParams.add("target_app_not_installed")
+        }
+
+        // Multi-factor complexity scoring (not raw word count)
+        var score = 0
+        if (clauses.size >= 2) score += 2
+        if (clauses.size >= 3) score += 2
+        if (matchedApps.size >= 2) score += 2
+        if (hasDependencies) score += 1
+        if (needsScreenInteraction) score += 1
+        if (hasConsequential) score += 2
+        if (hasVerification) score += 1
+        if (resolvedRefs.isNotEmpty()) score += 1
+        if (contradictions.isNotEmpty() || missingParams.isNotEmpty() || unresolvedRefs.isNotEmpty()) score += 3
+        if (classifiedLocal is CommandClassification.NormalChat && mightBeComplexActionCommand(resolvedText, installedApps)) score += 3
+
+        val isActionable = classifiedLocal is CommandClassification.ActionPlan ||
+            mightBeComplexActionCommand(resolvedText, installedApps) ||
+            contradictions.isNotEmpty() ||
+            missingParams.isNotEmpty() ||
+            unresolvedRefs.isNotEmpty()
+
+        val complexity = when {
+            !isActionable -> CommandComplexity.NORMAL_CHAT
+            score >= 4 -> CommandComplexity.COMPLEX
+            score >= 2 || steps.size >= 2 -> CommandComplexity.MEDIUM
+            else -> CommandComplexity.SIMPLE
+        }
+
+        val primaryIntent = steps.firstOrNull()?.actionKind?.name?.lowercase(Locale.US)
+            ?: when {
+                resolvedLower.contains("search") -> "search"
+                resolvedLower.contains("message") || resolvedLower.contains("whatsapp") -> "message"
+                resolvedLower.contains("call") -> "call"
+                resolvedLower.contains("open") || resolvedLower.contains("khol") -> "open_app"
+                else -> if (isActionable) "complex_action" else "chat"
+            }
+
+        return LocalNlpAnalysis(
+            originalTranscript = rawTranscript,
+            normalizedText = normalized,
+            resolvedTranscript = resolvedText,
+            clauses = clauses,
+            primaryIntent = primaryIntent,
+            targetAppLabels = matchedApps,
+            recipient = steps.firstOrNull { !it.recipient.isNullOrBlank() }?.recipient,
+            query = steps.firstOrNull {
+                it.actionKind == StepActionKind.IN_APP_SEARCH_INTENT ||
+                    it.actionKind == StepActionKind.OPEN_BROWSER_SEARCH_URL
+            }?.textPayload,
+            textPayload = steps.firstOrNull { !it.textPayload.isNullOrBlank() }?.textPayload,
+            contextReferences = resolvedRefs,
+            unresolvedReferences = unresolvedRefs,
+            hasDependencies = hasDependencies,
+            needsScreenInteraction = needsScreenInteraction,
+            hasConsequentialAction = hasConsequential,
+            hasVerificationRequirement = hasVerification,
+            complexityScore = score,
+            complexity = complexity,
+            ambiguities = ambiguities,
+            contradictions = contradictions,
+            missingParameters = missingParams,
+        )
+    }
+
+    private fun detectContradictions(lower: String): List<String> {
+        val issues = mutableListOf<String>()
+        if (Regex("""\b(?:kholo|khol|open|launch)\b.+\b(?:mat\s+khol(?:o|na)?|don'?t\s+open|do\s+not\s+open)\b""").containsMatchIn(lower)) {
+            issues.add("Contradictory open/do-not-open instruction")
+        }
+        val openAndCloseApp = Regex("""\bopen\s+([a-z0-9]+)\s+(?:and|aur|then)\s+(?:immediately\s+)?(?:close|band)\s+\1\b""").find(lower)
+            ?: Regex("""\b([a-z0-9]+)\s+khol(?:o|na)?\s+(?:aur|and)\s+(?:band\s+kar|close)\b""").find(lower)
+        if (openAndCloseApp != null) {
+            issues.add("Contradictory immediate open and close instruction")
+        }
+        if (Regex("""\b(?:message|msg)\s+bhej(?:o|do)?\b.+\bmat\s+bhej(?:o|na)?\b""").containsMatchIn(lower) ||
+            Regex("""\bsend\s+message\b.+\bdon'?t\s+send\b""").containsMatchIn(lower)
+        ) {
+            issues.add("Contradictory send and do-not-send instruction")
+        }
+        return issues
+    }
+
+    private fun detectMissingParameters(lower: String, resolvedRefs: List<String>): MutableList<String> {
+        val missing = mutableListOf<String>()
+        val bareSearch = Regex("""^(?:[a-z0-9\s]{2,24}\s+(?:par|pe|mein|on|in)\s+)?(?:search|find|dhoondh)\s*(?:karo|kar\s+do|kar\s+dena)?$""")
+            .matches(lower) ||
+            Regex("""^(?:open\s+[a-z0-9\s]{2,24}\s+(?:and|then)\s+)?(?:search|find)\s*$""").matches(lower)
+        if (bareSearch) {
+            missing.add("missing_search_query")
+        }
+        val bareCall = Regex("""^(?:call|dial|phone\s+karo|call\s+karo)$""").matches(lower)
+        if (bareCall) {
+            missing.add("missing_call_recipient")
+        }
+        val bareMsg = Regex("""^(?:(?:whatsapp|sms)\s+(?:par|pe|mein|on)?\s*)?(?:send\s+(?:a\s+)?)?(?:message|msg)\s*(?:bhejo|bhej\s+do|karo)?$""")
+            .matches(lower)
+        if (bareMsg && resolvedRefs.none { it.startsWith("prior_recipient:") }) {
+            missing.add("missing_message_recipient")
+        }
+        return missing
+    }
+
+    /**
+     * Semantic command and step-plan validator rejecting impossible, incomplete, contradictory,
+     * duplicated, unavailable-app, or dependency-invalid instructions before any UI action executes.
+     */
+    fun validateSemantically(
+        analysis: LocalNlpAnalysis,
+        classification: CommandClassification,
+        installedApps: List<InstalledAppInfo> = emptyList(),
+        context: CommandResolutionContext = CommandResolutionContext(),
+    ): SemanticValidationResult {
+        val issues = mutableListOf<SemanticValidationIssue>()
+        var unavailableAppName: String? = null
+        var pendingActionKind: String? = null
+        var pendingQuery: String? = null
+        var pendingRecipient: String? = null
+        var pendingMessage: String? = null
+        var pendingUrl: String? = null
+
+        if (analysis.contradictions.isNotEmpty()) {
+            issues.add(
+                SemanticValidationIssue(
+                    code = "CONTRADICTORY_INTENT",
+                    message = analysis.contradictions.first(),
+                    isBlocking = true,
+                )
+            )
+        }
+        if (analysis.unresolvedReferences.isNotEmpty()) {
+            issues.add(
+                SemanticValidationIssue(
+                    code = "UNRESOLVED_CONTEXT_REFERENCE",
+                    message = "Missing prior context for: ${analysis.unresolvedReferences.joinToString()}",
+                    isBlocking = true,
+                )
+            )
+        }
+        for (missing in analysis.missingParameters) {
+            issues.add(
+                SemanticValidationIssue(
+                    code = missing.uppercase(Locale.US),
+                    message = when (missing) {
+                        "missing_search_query" -> "Search command does not specify what to search for."
+                        "missing_call_recipient" -> "Call command does not specify whom to call."
+                        "missing_message_recipient" -> "Message command does not specify a recipient."
+                        "target_app_not_installed" -> "Requested app is not installed on this mobile."
+                        else -> "Missing parameter: $missing"
+                    },
+                    isBlocking = true,
+                )
+            )
+            if (missing == "target_app_not_installed" && unavailableAppName == null) {
+                val openCandidate = Regex("""^(?:open|launch)\s+([A-Za-z0-9]{3,24})$""", RegexOption.IGNORE_CASE)
+                    .matchEntire(analysis.resolvedTranscript)?.groupValues?.getOrNull(1)
+                if (!openCandidate.isNullOrBlank()) {
+                    unavailableAppName = openCandidate
+                    pendingActionKind = "OPEN_APP"
+                }
+            }
+        }
+
+        val browserConfirmedForUrl = analysis.contextReferences.any { it.startsWith("clarification_browser:") } ||
+            isBrowserAppQueryOrPackage(extractExplicitAppInUrlCommand(analysis.resolvedTranscript))
+
+        if (classification is CommandClassification.ActionPlan) {
+            val steps = classification.task.steps
+            val idToIndex = steps.mapIndexed { idx, s -> s.id to idx }.toMap()
+            steps.forEachIndexed { idx, step ->
+                val precededByAppInstall = steps.take(idx).any {
+                    it.actionKind == StepActionKind.INSTALL_APK ||
+                        (it.actionKind == StepActionKind.WAIT_FOR_OPERATION && it.waitOperationKind == WaitOperationKind.APP_INSTALLATION)
+                }
+
+                // Check installed target app availability across OPEN_APP, IN_APP_SEARCH_INTENT,
+                // DIRECT_WHATSAPP_CHAT, and native-domain OPEN_URL when installedApps inventory is known.
+                if (installedApps.isNotEmpty() && !precededByAppInstall) {
+                    val fgMatch = context.activeForegroundPackage != null &&
+                        step.targetPackage.equals(context.activeForegroundPackage, ignoreCase = true)
+
+                    when (step.actionKind) {
+                        StepActionKind.OPEN_APP,
+                        StepActionKind.IN_APP_SEARCH_INTENT,
+                        StepActionKind.DIRECT_WHATSAPP_CHAT -> {
+                            val queryOrPkg = step.targetPackage ?: step.targetAppQuery
+                            val rawLabel = step.targetAppQuery?.trim().orEmpty()
+                            val isGenericNoun = rawLabel.lowercase(Locale.US) in genericNonAppTargets
+                            val isBuiltIn = isBuiltInAlwaysPresentTarget(rawLabel) ||
+                                isBuiltInAlwaysPresentTarget(step.targetPackage)
+                            val resolved = if (fgMatch) {
+                                InstalledAppInfo(rawLabel.ifBlank { context.activeForegroundLabel ?: queryOrPkg.orEmpty() }, context.activeForegroundPackage!!)
+                            } else {
+                                resolveInstalledApp(step.targetPackage, installedApps)
+                                    ?: resolveInstalledApp(step.targetAppQuery, installedApps)
+                            }
+                            if (resolved == null && !isGenericNoun && !isBuiltIn && queryOrPkg != null) {
+                                val appDisplay = rawLabel.ifBlank { queryOrPkg }
+                                issues.add(
+                                    SemanticValidationIssue(
+                                        code = "TARGET_APP_NOT_INSTALLED",
+                                        message = "$appDisplay is not installed on this device.",
+                                        isBlocking = true,
+                                    )
+                                )
+                                if (unavailableAppName == null) {
+                                    unavailableAppName = appDisplay
+                                    pendingActionKind = when (step.actionKind) {
+                                        StepActionKind.IN_APP_SEARCH_INTENT -> "SEARCH"
+                                        StepActionKind.DIRECT_WHATSAPP_CHAT -> "WHATSAPP_MESSAGE"
+                                        else -> "OPEN_APP"
+                                    }
+                                    pendingQuery = step.textPayload
+                                    pendingRecipient = step.recipient
+                                    pendingMessage = step.textPayload
+                                }
+                            }
+                        }
+
+                        StepActionKind.OPEN_URL -> {
+                            val domainMatch = matchUrlToNativeApp(step.url)
+                            if (domainMatch != null && !browserConfirmedForUrl) {
+                                val resolvedNative = resolveInstalledApp(domainMatch.appName, installedApps)
+                                    ?: domainMatch.candidatePackages.firstNotNullOfOrNull { resolveInstalledApp(it, installedApps) }
+                                if (resolvedNative == null) {
+                                    issues.add(
+                                        SemanticValidationIssue(
+                                            code = "TARGET_APP_NOT_INSTALLED",
+                                            message = "${domainMatch.appName} app is not installed on this device.",
+                                            isBlocking = true,
+                                        )
+                                    )
+                                    if (unavailableAppName == null) {
+                                        unavailableAppName = domainMatch.appName
+                                        pendingActionKind = if (!domainMatch.extractedSearchQuery.isNullOrBlank()) "SEARCH" else "OPEN_URL"
+                                        pendingQuery = domainMatch.extractedSearchQuery
+                                        pendingUrl = step.url
+                                    }
+                                }
+                            }
+                        }
+
+                        else -> Unit
+                    }
+                }
+
+                // Check missing required fields on action steps
+                if ((step.actionKind == StepActionKind.IN_APP_SEARCH_INTENT ||
+                        step.actionKind == StepActionKind.OPEN_BROWSER_SEARCH_URL ||
+                        step.actionKind == StepActionKind.TYPE_TEXT) && step.textPayload.isNullOrBlank()
+                ) {
+                    issues.add(
+                        SemanticValidationIssue(
+                            code = "MISSING_TEXT_PAYLOAD",
+                            message = "Step ${step.id} requires non-empty text/query.",
+                            isBlocking = true,
+                        )
+                    )
+                }
+                if ((step.actionKind == StepActionKind.DIRECT_WHATSAPP_CHAT ||
+                        step.actionKind == StepActionKind.DIRECT_SMS_CHAT ||
+                        step.actionKind == StepActionKind.DIRECT_PHONE_CALL) && step.recipient.isNullOrBlank()
+                ) {
+                    issues.add(
+                        SemanticValidationIssue(
+                            code = "MISSING_RECIPIENT",
+                            message = "Step ${step.id} requires a recipient.",
+                            isBlocking = true,
+                        )
+                    )
+                }
+                // Validate dependency ordering (no missing/forward-index dependencies)
+                for (dep in step.dependencies) {
+                    val depIdx = idToIndex[dep]
+                    if (depIdx == null || depIdx >= idx) {
+                        issues.add(
+                            SemanticValidationIssue(
+                                code = "INVALID_DEPENDENCY_ORDER",
+                                message = "Step ${step.id} has invalid dependency $dep.",
+                                isBlocking = true,
+                            )
+                        )
+                    }
+                }
+                // Prevent duplicate consecutive identical UI steps
+                val prev = steps.getOrNull(idx - 1)
+                if (prev != null &&
+                    prev.actionKind == step.actionKind &&
+                    prev.targetPackage == step.targetPackage &&
+                    prev.targetElementQuery == step.targetElementQuery &&
+                    prev.textPayload == step.textPayload &&
+                    prev.recipient == step.recipient &&
+                    step.actionKind !in setOf(StepActionKind.SCROLL_SCREEN, StepActionKind.WAIT_SETTLE)
+                ) {
+                    issues.add(
+                        SemanticValidationIssue(
+                            code = "DUPLICATE_STEP",
+                            message = "Duplicate adjacent action '${step.title}'.",
+                            isBlocking = false,
+                        )
+                    )
+                }
+                // Check UI target role compatibility on search/type vs voice mic cues
+                if (step.actionKind == StepActionKind.TYPE_INTO_MESSAGE_BOX ||
+                    step.actionKind == StepActionKind.IN_APP_UI_SEARCH ||
+                    step.actionKind == StepActionKind.TYPE_TEXT
+                ) {
+                    if (UniversalSemanticClassifier.isVoiceOrMicLabel(step.targetElementQuery)) {
+                        issues.add(
+                            SemanticValidationIssue(
+                                code = "INCOMPATIBLE_UI_ROLE",
+                                message = "Cannot type text into a microphone/voice button.",
+                                isBlocking = true,
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        val blocking = issues.firstOrNull { it.isBlocking }
+        val question = blocking?.let { issue ->
+            when (issue.code) {
+                "CONTRADICTORY_INTENT" -> "Aap exact kya karna chahte hain? Command mein do opposite actions hain."
+                "UNRESOLVED_CONTEXT_REFERENCE" -> "Kis app ya pehle wale kaam ke baare mein bol rahe hain? Kripya app ya details clear karein."
+                "MISSING_SEARCH_QUERY" -> "Aap kya search karna chahte hain?"
+                "MISSING_CALL_RECIPIENT" -> "Aap kisko call karna chahte hain?"
+                "MISSING_MESSAGE_RECIPIENT", "MISSING_RECIPIENT" -> "Aap kisko message bhejna chahte hain?"
+                "UNKNOWN_TARGET_APP", "TARGET_APP_NOT_INSTALLED" -> {
+                    val missingName = unavailableAppName
+                    if (!missingName.isNullOrBlank()) {
+                        buildUnavailableAppClarificationQuestion(
+                            appName = missingName,
+                            actionKind = pendingActionKind ?: "OPEN_APP",
+                            query = pendingQuery,
+                        )
+                    } else {
+                        "Kaunsa installed app kholna hai?"
+                    }
+                }
+                "INCOMPATIBLE_UI_ROLE" -> "Target field text input ke liye sahi nahi lag raha — kripya clear karein."
+                else -> "Kripya is command ki missing details clear karein."
+            }
+        }
+        return SemanticValidationResult(
+            isValid = blocking == null,
+            issues = issues,
+            clarificationQuestion = question,
+            unavailableAppName = unavailableAppName,
+            pendingActionKind = pendingActionKind,
+            pendingQuery = pendingQuery,
+            pendingRecipient = pendingRecipient,
+            pendingMessage = pendingMessage,
+            pendingUrl = pendingUrl,
+        )
+    }
+
+    /**
+     * Unified 3-tier + validation entry point for natural-language understanding & routing:
+     * - Tier 0 (`DIRECT_CHAT`): greetings, `"Hello karo"`, and pure questions -> 0ms Gemini Live conversation.
+     * - Tier 1 (`LOCAL_FAST_PATH`): simple or cleanly parsed medium deterministic workflows -> <5ms local plan.
+     * - Tier 2 (`AI_PLANNER_PATH`): complex, multi-app, ambiguous, colloquial workflows -> Gemini Fast Planner.
+     * - (`CLARIFICATION_NEEDED`): contradictory, unavailable-app, or missing required info -> single clear question.
+     */
+    fun analyzeAndRoute(
+        rawTranscript: String,
+        installedApps: List<InstalledAppInfo> = emptyList(),
+        context: CommandResolutionContext = CommandResolutionContext(),
+    ): CommandRoutingDecision {
+        val analysis = analyzeLocally(rawTranscript, installedApps, context)
+        if (analysis.complexity == CommandComplexity.NORMAL_CHAT) {
+            return CommandRoutingDecision(
+                complexity = CommandComplexity.NORMAL_CHAT,
+                routingPath = RoutingPath.DIRECT_CHAT,
+                analysis = analysis,
+                classification = CommandClassification.NormalChat,
+                validation = SemanticValidationResult(isValid = true),
+            )
+        }
+
+        // Check contradictions, unavailable apps & missing params BEFORE dispatching
+        val localClass = classify(analysis.resolvedTranscript, installedApps)
+        val validation = validateSemantically(analysis, localClass, installedApps, context)
+        if (!validation.isValid && validation.clarificationQuestion != null) {
+            return CommandRoutingDecision(
+                complexity = analysis.complexity,
+                routingPath = RoutingPath.CLARIFICATION_NEEDED,
+                analysis = analysis,
+                classification = CommandClassification.NeedsClarification(
+                    question = validation.clarificationQuestion,
+                    understoodGoal = analysis.normalizedText,
+                    unavailableAppName = validation.unavailableAppName,
+                    pendingActionKind = validation.pendingActionKind,
+                    pendingQuery = validation.pendingQuery,
+                    pendingRecipient = validation.pendingRecipient,
+                    pendingMessage = validation.pendingMessage,
+                    pendingUrl = validation.pendingUrl,
+                ),
+                validation = validation,
+            )
+        }
+
+        val needsAi = requiresAiIntentUnderstanding(analysis.resolvedTranscript, installedApps) ||
+            analysis.complexity == CommandComplexity.COMPLEX ||
+            localClass is CommandClassification.NormalChat
+
+        val routing = if (needsAi) {
+            RoutingPath.AI_PLANNER_PATH
+        } else {
+            RoutingPath.LOCAL_FAST_PATH
+        }
+
+        return CommandRoutingDecision(
+            complexity = analysis.complexity,
+            routingPath = routing,
+            analysis = analysis,
+            classification = localClass,
+            validation = validation,
+        )
     }
 }

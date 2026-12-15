@@ -20,6 +20,7 @@ import com.example.control.LavaAccessibilityService
 import com.example.data.LavaMemoryStore
 import com.example.data.LavaPreferencesRepository
 import com.example.execution.CommandClassification
+import com.example.execution.CommandResolutionContext
 import com.example.execution.DynamicTaskGraphController
 import com.example.execution.ExecutionStep
 import com.example.execution.FastAiCommandPlanner
@@ -27,12 +28,14 @@ import com.example.execution.LavaTimeScheduler
 import com.example.execution.MidExecutionModificationKind
 import com.example.execution.PlanRevisionMode
 import com.example.execution.PlannedStepTask
+import com.example.execution.RoutingPath
 import com.example.execution.ScheduledTimeTask
 import com.example.execution.StepActionKind
 import com.example.execution.StepExecutionMode
 import com.example.execution.StepExecutionOverlayState
 import com.example.execution.StepExecutionPlanner
 import com.example.execution.StepStatus
+import com.example.execution.StepTaskRunResult
 import com.example.execution.WorkflowCheckpointCodec
 import com.example.execution.WorkflowExecutionContext
 import com.example.files.LavaFileManager
@@ -206,6 +209,10 @@ class LavaSessionController private constructor(
     private var liveToolCommandLabel: String = ""
     @Volatile
     private var lastAutoPlannedUserMsgId: String? = null
+    @Volatile
+    private var lastBlockedUnavailableMsgId: String? = null
+    @Volatile
+    private var commandResolutionContext: CommandResolutionContext = CommandResolutionContext()
     private val fastAiCommandPlanner = FastAiCommandPlanner()
     private var toolQueueChannel = Channel<LavaAiEvent.ToolCallRequested>(Channel.UNLIMITED)
     private var toolQueueWorkerJob: Job? = null
@@ -1078,6 +1085,20 @@ class LavaSessionController private constructor(
         }
 
         val currentApps = _uiState.value.installedApps
+        if (currentApps.isNotEmpty()) {
+            dispatchTextCommandWithApps(trimmed, currentApps)
+        } else {
+            scope.launch {
+                val loadedApps = ensureInstalledAppsLoaded()
+                dispatchTextCommandWithApps(trimmed, loadedApps)
+            }
+        }
+    }
+
+    private fun dispatchTextCommandWithApps(
+        trimmed: String,
+        currentApps: List<InstalledAppInfo>,
+    ) {
         // In-flight dynamic task graph mutation: if an autonomous task is currently running and
         // the user issues a mid-execution correction, cancellation of pending send, or step addition
         // (e.g. "Nahi ruk, Chrome nahi YouTube khol." or "Message mat bhej, sirf chat open kar."),
@@ -1112,14 +1133,14 @@ class LavaSessionController private constructor(
             }
         }
 
-        val needsAiUnderstanding = StepExecutionPlanner.requiresAiIntentUnderstanding(trimmed, currentApps)
-        val instantClassification = if (!needsAiUnderstanding) {
-            StepExecutionPlanner.classify(trimmed, currentApps)
-        } else {
-            null
-        }
+        val liveContext = contextWithLiveForegroundApp(currentApps)
+        val routing = StepExecutionPlanner.analyzeAndRoute(
+            rawTranscript = trimmed,
+            installedApps = currentApps,
+            context = liveContext,
+        )
 
-        if (instantClassification is CommandClassification.NormalChat && !aiEngine.isApiKeyConfigured) {
+        if (routing.routingPath == RoutingPath.DIRECT_CHAT && !aiEngine.isApiKeyConfigured) {
             _uiState.update {
                 it.copy(
                     phase = LavaSessionPhase.ERROR,
@@ -1144,10 +1165,27 @@ class LavaSessionController private constructor(
         appendMessage(userMessage)
         persistFinalizedMessageAsync(userMessage, extractUserMemory = true)
 
-        // Simple single-step action -> execute immediately (<5ms).
-        if (instantClassification is CommandClassification.ActionPlan) {
+        // Semantic validation blocked missing/contradictory/unresolved input -> ask ONE clear question.
+        if (routing.routingPath == RoutingPath.CLARIFICATION_NEEDED &&
+            routing.classification is CommandClassification.NeedsClarification
+        ) {
+            updateCommandResolutionContextFromClarification(routing.classification, trimmed)
+            val clarifyMsg = ConversationMessage(
+                id = UUID.randomUUID().toString(),
+                role = ConversationRole.ASSISTANT,
+                text = routing.classification.question,
+            )
+            appendMessage(clarifyMsg)
+            persistFinalizedMessageAsync(clarifyMsg, extractUserMemory = false)
+            return
+        }
+
+        // Tier 1 deterministic fast path -> execute immediately (<5ms).
+        if (routing.routingPath == RoutingPath.LOCAL_FAST_PATH &&
+            routing.classification is CommandClassification.ActionPlan
+        ) {
             lastAutoPlannedUserMsgId = userMessage.id
-            launchStepExecutionTask(instantClassification.task)
+            launchStepExecutionTask(routing.classification.task)
             return
         }
 
@@ -1161,7 +1199,7 @@ class LavaSessionController private constructor(
                     followUpCommand = trimmed,
                     activeTask = liveTask,
                     completedStepIds = liveCtx?.verifiedStepIds?.toSet().orEmpty(),
-                    installedApps = _uiState.value.installedApps,
+                    installedApps = _uiState.value.installedApps.ifEmpty { currentApps },
                     apiKey = aiEngine.getConfiguredApiKey(),
                 )
                 if (revision != null && revision.mode != PlanRevisionMode.NEW_TASK) {
@@ -1185,14 +1223,33 @@ class LavaSessionController private constructor(
                 }
             }
 
-            // Compound / multi-action / freeform command -> Understand user intent FIRST via fast AI,
-            // then break into clean atomic steps before executing. Pure normal chat stays 0ms overhead.
-            if (needsAiUnderstanding) {
-                val planned = understandAndPlanCommand(trimmed, _uiState.value.installedApps)
-                if (planned is CommandClassification.ActionPlan) {
-                    lastAutoPlannedUserMsgId = userMessage.id
-                    launchStepExecutionTask(planned.task)
-                    return@launch
+            // Tier 2 complex/compound/ambiguous/colloquial workflow -> Understand user intent FIRST via fast AI,
+            // receiving both untouched raw transcript and resolved context, then validate & execute.
+            if (routing.routingPath == RoutingPath.AI_PLANNER_PATH) {
+                val appsSnapshot = ensureInstalledAppsLoaded()
+                val planned = understandAndPlanCommand(
+                    rawText = trimmed,
+                    installedApps = appsSnapshot,
+                    context = contextWithLiveForegroundApp(appsSnapshot),
+                )
+                when (planned) {
+                    is CommandClassification.NeedsClarification -> {
+                        updateCommandResolutionContextFromClarification(planned, trimmed)
+                        val clarifyMsg = ConversationMessage(
+                            id = UUID.randomUUID().toString(),
+                            role = ConversationRole.ASSISTANT,
+                            text = planned.question,
+                        )
+                        appendMessage(clarifyMsg)
+                        persistFinalizedMessageAsync(clarifyMsg, extractUserMemory = false)
+                        return@launch
+                    }
+                    is CommandClassification.ActionPlan -> {
+                        lastAutoPlannedUserMsgId = userMessage.id
+                        launchStepExecutionTask(planned.task)
+                        return@launch
+                    }
+                    CommandClassification.NormalChat -> Unit
                 }
                 if (!aiEngine.isApiKeyConfigured) {
                     _uiState.update {
@@ -1231,21 +1288,30 @@ class LavaSessionController private constructor(
 
     /**
      * Understand-first command planner shared across BOTH text and voice paths:
-     * 1. Pure chat & simple 1-step commands bypass AI completely (0ms overhead).
-     * 2. Compound / multi-app / freeform / colloquial Hindi-Hinglish commands go through
-     *    [FastAiCommandPlanner] FIRST (Stage 1: understand user intent -> Stage 2: break into clean atomic steps).
-     * 3. If offline, missing key, or timed out, falls back seamlessly to upgraded local
-     *    [StepExecutionPlanner.classify].
+     * 1. Tier 0 Pure chat (`DIRECT_CHAT`) & greetings ("Hello karo") -> NormalChat (0ms overhead).
+     * 2. Validation failures (`CLARIFICATION_NEEDED`) -> single clarification question, zero blind taps.
+     * 3. Tier 1 Simple/clean deterministic actions (`LOCAL_FAST_PATH`) -> local ActionPlan (<5ms).
+     * 4. Tier 2 Complex/colloquial commands (`AI_PLANNER_PATH`) -> [FastAiCommandPlanner] with untouched
+     *    original transcript + [LocalNlpAnalysis] + [CommandResolutionContext], with local fallback.
      */
     private suspend fun understandAndPlanCommand(
         rawText: String,
         installedApps: List<InstalledAppInfo>,
+        context: CommandResolutionContext = contextWithLiveForegroundApp(installedApps),
     ): CommandClassification {
         val trimmed = rawText.trim()
         if (trimmed.isEmpty()) return CommandClassification.NormalChat
 
-        if (!StepExecutionPlanner.requiresAiIntentUnderstanding(trimmed, installedApps)) {
-            return StepExecutionPlanner.classify(trimmed, installedApps)
+        val routing = StepExecutionPlanner.analyzeAndRoute(
+            rawTranscript = trimmed,
+            installedApps = installedApps,
+            context = context,
+        )
+        when (routing.routingPath) {
+            RoutingPath.DIRECT_CHAT -> return CommandClassification.NormalChat
+            RoutingPath.CLARIFICATION_NEEDED,
+            RoutingPath.LOCAL_FAST_PATH -> return routing.classification
+            RoutingPath.AI_PLANNER_PATH -> Unit
         }
 
         val apiKey = aiEngine.getConfiguredApiKey()
@@ -1255,13 +1321,15 @@ class LavaSessionController private constructor(
                 installedApps = installedApps,
                 apiKey = apiKey,
                 timeoutMs = if (trimmed.length > 90) 3600L else 2200L,
+                localAnalysis = routing.analysis,
+                context = context,
             )
             if (aiClassified != null) {
                 return aiClassified
             }
         }
 
-        return StepExecutionPlanner.classify(trimmed, installedApps)
+        return routing.classification
     }
 
     private suspend fun executeUnifiedVoicePlanAndAck(
@@ -1322,6 +1390,8 @@ class LavaSessionController private constructor(
                 )
             }
         }
+
+        updateCommandResolutionContextFromTask(plan, runResult)
 
         val unifiedResult = CommandExecutionResult(
             commandName = "STEP_EXECUTION",
@@ -1436,6 +1506,8 @@ class LavaSessionController private constructor(
                     }
                 }
 
+                updateCommandResolutionContextFromTask(plan, result)
+
                 val logEntry = ToolExecutionLogEntry(
                     id = plan.id,
                     timestampMs = System.currentTimeMillis(),
@@ -1470,6 +1542,87 @@ class LavaSessionController private constructor(
             }
         }
         activeStepExecutionJob = job
+    }
+
+    private suspend fun ensureInstalledAppsLoaded(): List<InstalledAppInfo> {
+        val existing = _uiState.value.installedApps
+        if (existing.isNotEmpty()) return existing
+        val loaded = withContext(Dispatchers.IO) {
+            runCatching { appResolver.listLaunchableApps() }.getOrDefault(emptyList())
+        }
+        if (loaded.isNotEmpty()) {
+            _uiState.update { state ->
+                if (state.installedApps.isEmpty()) state.copy(installedApps = loaded) else state
+            }
+        }
+        return _uiState.value.installedApps.ifEmpty { loaded }
+    }
+
+    private fun contextWithLiveForegroundApp(apps: List<InstalledAppInfo>): CommandResolutionContext {
+        val fgPkg = runCatching {
+            LavaAccessibilityService.activeService?.rootInActiveWindow?.packageName?.toString()
+                ?.takeIf { it.isNotBlank() && it != appContext.packageName && it != "com.android.systemui" }
+        }.getOrNull()
+        val fgLabel = fgPkg?.let { pkg ->
+            StepExecutionPlanner.resolveInstalledApp(pkg, apps)?.label
+                ?: appResolver.resolvePackageDirect(pkg)?.label
+        }
+        return commandResolutionContext.copy(
+            activeForegroundPackage = fgPkg ?: commandResolutionContext.activeForegroundPackage,
+            activeForegroundLabel = fgLabel ?: commandResolutionContext.activeForegroundLabel,
+        )
+    }
+
+    private fun updateCommandResolutionContextFromClarification(
+        clarify: CommandClassification.NeedsClarification,
+        rawUserCommand: String,
+    ) {
+        commandResolutionContext = commandResolutionContext.copy(
+            lastCommand = rawUserCommand.ifBlank { commandResolutionContext.lastCommand },
+            pendingUnavailableApp = clarify.unavailableAppName,
+            pendingClarificationAction = clarify.pendingActionKind,
+            pendingClarificationQuery = clarify.pendingQuery ?: commandResolutionContext.pendingClarificationQuery,
+            pendingClarificationRecipient = clarify.pendingRecipient ?: commandResolutionContext.pendingClarificationRecipient,
+            pendingClarificationMessage = clarify.pendingMessage ?: commandResolutionContext.pendingClarificationMessage,
+            pendingClarificationUrl = clarify.pendingUrl ?: commandResolutionContext.pendingClarificationUrl,
+        )
+    }
+
+    private fun updateCommandResolutionContextFromTask(
+        task: PlannedStepTask,
+        runResult: StepTaskRunResult,
+    ) {
+        val completed = runResult.finalState.steps.filter { it.status == StepStatus.COMPLETED }
+        val lastWithApp = completed.lastOrNull { !it.targetPackage.isNullOrBlank() || !it.targetAppQuery.isNullOrBlank() }
+        val lastWithQuery = completed.lastOrNull {
+            (it.actionKind == StepActionKind.IN_APP_SEARCH_INTENT ||
+                it.actionKind == StepActionKind.OPEN_BROWSER_SEARCH_URL) &&
+                !it.textPayload.isNullOrBlank()
+        }
+        val lastWithRecipient = completed.lastOrNull { !it.recipient.isNullOrBlank() }
+        val lastArtifactEntry = runResult.context.artifacts.entries.lastOrNull()
+        commandResolutionContext = CommandResolutionContext(
+            lastCommand = task.originalCommand.ifBlank { commandResolutionContext.lastCommand },
+            lastAppPackage = runResult.context.activeAppPackage
+                ?: lastWithApp?.targetPackage
+                ?: commandResolutionContext.lastAppPackage,
+            lastAppLabel = runResult.context.activeAppLabel
+                ?: lastWithApp?.targetAppQuery
+                ?: commandResolutionContext.lastAppLabel,
+            lastQuery = lastWithQuery?.textPayload ?: commandResolutionContext.lastQuery,
+            lastRecipient = lastWithRecipient?.recipient ?: commandResolutionContext.lastRecipient,
+            lastArtifactKey = lastArtifactEntry?.key ?: commandResolutionContext.lastArtifactKey,
+            lastArtifactValue = lastArtifactEntry?.value ?: commandResolutionContext.lastArtifactValue,
+            activeTaskSummary = if (runResult.completed) null else task.summaryTitle,
+            activeForegroundPackage = runResult.context.activeAppPackage ?: commandResolutionContext.activeForegroundPackage,
+            activeForegroundLabel = runResult.context.activeAppLabel ?: commandResolutionContext.activeForegroundLabel,
+            pendingUnavailableApp = null,
+            pendingClarificationAction = null,
+            pendingClarificationQuery = null,
+            pendingClarificationRecipient = null,
+            pendingClarificationMessage = null,
+            pendingClarificationUrl = null,
+        )
     }
 
     fun executeDirectCommandForVerification(command: LavaCommand) {
@@ -1900,7 +2053,8 @@ class LavaSessionController private constructor(
             command
         }
 
-        val currentApps = _uiState.value.installedApps
+        val currentApps = ensureInstalledAppsLoaded()
+        val liveCtx = contextWithLiveForegroundApp(currentApps)
         // Brief 160ms settle if Gemini Live sent a tool call milliseconds before the spoken transcript arrived.
         var latestUserMsg = _uiState.value.messages.lastOrNull { it.role == ConversationRole.USER }
         if (reportBackToAi && (latestUserMsg == null || latestUserMsg.text.isBlank())) {
@@ -1915,11 +2069,45 @@ class LavaSessionController private constructor(
             command = effectiveCommand,
             lastUserText = latestUserText,
             installedApps = currentApps,
+            context = liveCtx,
         )
 
+        // If we already blocked this exact user turn due to an unavailable app, prevent any follow-up
+        // browser/visual redirect from the same turn before the user answers the clarification question.
+        if (reportBackToAi &&
+            latestUserMsg != null &&
+            latestUserMsg.id == lastBlockedUnavailableMsgId &&
+            !StepExecutionPlanner.isBrowserExplicitlyConfirmed(latestUserText)
+        ) {
+            val blockedMsg = commandResolutionContext.pendingUnavailableApp?.let { app ->
+                StepExecutionPlanner.buildUnavailableAppClarificationQuestion(
+                    appName = app,
+                    actionKind = commandResolutionContext.pendingClarificationAction ?: "OPEN_APP",
+                    query = commandResolutionContext.pendingClarificationQuery,
+                )
+            } ?: "Requested app is not installed. Wait for the user's clarification before opening Chrome."
+            aiEngine.sendToolResult(
+                callId = callId,
+                functionName = functionName,
+                result = CommandExecutionResult(
+                    commandName = functionName,
+                    status = CommandExecutionStatus.FAILED,
+                    message = "STOP_DO_NOT_OPEN_CHROME: $blockedMsg",
+                ),
+                updatedScreen = _uiState.value.latestScreenMeta,
+            )
+            _uiState.update { state ->
+                state.copy(
+                    isAutonomousTaskRunning = false,
+                    phase = if (state.isSessionActive) LavaSessionPhase.LISTENING else LavaSessionPhase.IDLE,
+                )
+            }
+            return
+        }
+
         // When a spoken voice turn maps to a direct-shortcut action (YouTube/Chrome direct search,
-        // direct WhatsApp/SMS chat + auto-send, direct phone call) OR any multi-step compound plan,
-        // understand intent FIRST and execute the shortest verified direct plan immediately!
+        // direct WhatsApp/SMS chat + auto-send, direct phone call, or native app launch/URL) OR
+        // needs unavailable-app clarification, understand intent FIRST before letting Live tool calls touch Chrome!
         if (reportBackToAi &&
             latestUserMsg != null &&
             latestUserMsg.id != lastAutoPlannedUserMsgId &&
@@ -1929,7 +2117,38 @@ class LavaSessionController private constructor(
             guardedCommand !is LavaCommand.CaptureScreen &&
             guardedCommand !is LavaCommand.ListInstalledApps
         ) {
-            val spokenPlan = understandAndPlanCommand(latestUserText, currentApps)
+            val spokenPlan = understandAndPlanCommand(latestUserText, currentApps, liveCtx)
+            if (spokenPlan is CommandClassification.NeedsClarification) {
+                lastAutoPlannedUserMsgId = latestUserMsg.id
+                lastBlockedUnavailableMsgId = latestUserMsg.id
+                updateCommandResolutionContextFromClarification(spokenPlan, latestUserText)
+                if (_uiState.value.messages.lastOrNull()?.text != spokenPlan.question) {
+                    val clarifyMsg = ConversationMessage(
+                        id = UUID.randomUUID().toString(),
+                        role = ConversationRole.ASSISTANT,
+                        text = spokenPlan.question,
+                    )
+                    appendMessage(clarifyMsg)
+                    persistFinalizedMessageAsync(clarifyMsg, extractUserMemory = false)
+                }
+                aiEngine.sendToolResult(
+                    callId = callId,
+                    functionName = functionName,
+                    result = CommandExecutionResult(
+                        commandName = functionName,
+                        status = CommandExecutionStatus.FAILED,
+                        message = "STOP_DO_NOT_OPEN_CHROME: ${spokenPlan.question} Ask this exact question clearly and wait for the user's confirmation.",
+                    ),
+                    updatedScreen = _uiState.value.latestScreenMeta,
+                )
+                _uiState.update { state ->
+                    state.copy(
+                        isAutonomousTaskRunning = false,
+                        phase = if (state.isSessionActive) LavaSessionPhase.LISTENING else LavaSessionPhase.IDLE,
+                    )
+                }
+                return
+            }
             val directVoiceShortcutKinds = setOf(
                 StepActionKind.IN_APP_SEARCH_INTENT,
                 StepActionKind.OPEN_BROWSER_SEARCH_URL,
@@ -1937,9 +2156,16 @@ class LavaSessionController private constructor(
                 StepActionKind.DIRECT_SMS_CHAT,
                 StepActionKind.DIRECT_PHONE_CALL,
             )
+            val isGuardedBrowserToolAttempt = guardedCommand is LavaCommand.OpenApp &&
+                StepExecutionPlanner.isBrowserAppQueryOrPackage(
+                    guardedCommand.packageName.ifBlank { guardedCommand.appLabel.orEmpty() }
+                ) &&
+                !StepExecutionPlanner.isBrowserExplicitlyConfirmed(latestUserText)
             if (spokenPlan is CommandClassification.ActionPlan &&
                 (spokenPlan.task.steps.size >= 2 ||
-                    spokenPlan.task.steps.any { it.actionKind in directVoiceShortcutKinds })
+                    spokenPlan.task.steps.any { it.actionKind in directVoiceShortcutKinds } ||
+                    (spokenPlan.task.steps.any { it.actionKind == StepActionKind.OPEN_APP } &&
+                        (guardedCommand !is LavaCommand.OpenApp || isGuardedBrowserToolAttempt)))
             ) {
                 lastAutoPlannedUserMsgId = latestUserMsg.id
                 executeUnifiedVoicePlanAndAck(
@@ -2124,7 +2350,11 @@ class LavaSessionController private constructor(
             result.message.contains("Send", ignoreCase = true)
         ) {
             val sendStepIdx = liveToolSteps.size
-            val expectedPkg = if (guardedCommand.action.lowercase(Locale.US).contains("sms")) null else "com.whatsapp"
+            val expectedPkg = if (guardedCommand.action.lowercase(Locale.US).contains("sms")) {
+                null
+            } else {
+                communicationController.installedWhatsAppPackage() ?: "com.whatsapp"
+            }
             liveToolSteps.add(
                 ExecutionStep(
                     id = "live_autosend_$callId",
