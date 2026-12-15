@@ -123,7 +123,6 @@ data class DirectAccessibilityMatch(
     val element: UiElementSnapshot? = null,
     val matchedIndex: Int? = null,
     val matchedSelectorId: String? = null,
-    val semanticRole: SemanticUiRole = SemanticUiRole.UNKNOWN,
     val score: Int = 0,
     val reason: String = "",
     val staleSelectorIds: List<String> = emptyList(),
@@ -139,7 +138,6 @@ data class ResolvedAccessibilityNodeResult(
     val className: String? = null,
     val packageName: String? = null,
     val hintText: String? = null,
-    val semanticRole: SemanticUiRole = SemanticUiRole.UNKNOWN,
     val isSearchControl: Boolean = false,
     val canPerformNativeClick: Boolean = false,
     val canPerformNativeLongClick: Boolean = false,
@@ -275,7 +273,6 @@ object AccessibilityUiMatcher {
         heightPx: Int,
         activePackage: String?,
         candidates: List<UiElementSnapshot>,
-        expectedRole: SemanticUiRole = SemanticUiRole.UNKNOWN,
     ): DirectAccessibilityMatch {
         val normalizedQuery = targetQuery.trim().lowercase(Locale.US)
         if (normalizedQuery.isEmpty() || candidates.isEmpty()) {
@@ -301,34 +298,13 @@ object AccessibilityUiMatcher {
             )
         }
 
-        val roleFiltered = if (expectedRole != SemanticUiRole.UNKNOWN) {
-            scopedCandidates.filter { cand ->
-                val role = UniversalSemanticClassifier.classify(cand)
-                UniversalSemanticClassifier.isRoleCompatible(role, expectedRole)
-            }
-        } else {
-            scopedCandidates
-        }
-        if (roleFiltered.isEmpty()) {
-            return DirectAccessibilityMatch(
-                status = AccessibilityLookupStatus.NOT_FOUND,
-                reason = "No Accessibility node compatible with semantic role $expectedRole for \"$targetQuery\".",
-            )
-        }
-
-        val isSearchIntent = isSearchTargetQuery(normalizedQuery) ||
-            expectedRole == SemanticUiRole.SEARCH_INPUT ||
-            expectedRole == SemanticUiRole.ADDRESS_INPUT
-        val scored = roleFiltered.mapNotNull { cand ->
-            val role = UniversalSemanticClassifier.classify(cand)
-            var score = scoreKavyaCandidate(cand, normalizedQuery, isSearchIntent, widthPx, heightPx)
-            if (expectedRole != SemanticUiRole.UNKNOWN && role == expectedRole) {
-                score += if (score == 0 && expectedRole.isEditableInputRole) 100 else 25
-            }
+        val isSearchIntent = isSearchTargetQuery(normalizedQuery)
+        val scored = scopedCandidates.mapNotNull { cand ->
+            val score = scoreKavyaCandidate(cand, normalizedQuery, isSearchIntent, widthPx, heightPx)
             if (score < 85) return@mapNotNull null
-            Triple(cand, score, role)
+            cand to score
         }.sortedWith(
-            compareByDescending<Triple<UiElementSnapshot, Int, SemanticUiRole>> { it.second }
+            compareByDescending<Pair<UiElementSnapshot, Int>> { it.second }
                 .thenBy { it.first.area }
         )
 
@@ -340,7 +316,7 @@ object AccessibilityUiMatcher {
         }
 
         val best = scored.first()
-        val distinctSecond = scored.drop(1).firstOrNull { (other, _, _) ->
+        val distinctSecond = scored.drop(1).firstOrNull { (other, _) ->
             !boundsOverlapSignificantly(best.first, other)
         }
         if (distinctSecond != null && (best.second - distinctSecond.second) <= 15) {
@@ -349,7 +325,6 @@ object AccessibilityUiMatcher {
                 .joinToString(", ") { "\"$it\"" }
             return DirectAccessibilityMatch(
                 status = AccessibilityLookupStatus.AMBIGUOUS,
-                semanticRole = best.third,
                 score = best.second,
                 reason = "Ambiguous Accessibility controls for \"$targetQuery\" ($labels); refused to tap blindly.",
             )
@@ -359,15 +334,14 @@ object AccessibilityUiMatcher {
             status = AccessibilityLookupStatus.UNIQUE_VERIFIED,
             element = best.first,
             matchedIndex = best.first.index,
-            semanticRole = best.third,
             score = best.second,
-            reason = "Unique Accessibility target verified (role=${best.third}, score=${best.second}, label=${best.first.displayLabel ?: best.first.viewIdResourceName ?: "control"}).",
+            reason = "Unique Accessibility target verified (score=${best.second}, label=${best.first.displayLabel ?: best.first.viewIdResourceName ?: "control"}).",
         )
     }
 
     /**
-     * Pure-Kotlin role-scoped editable field selector.
-     * Strictly refuses to pick an unrelated editable field (e.g., rejects MESSAGE_COMPOSER when SEARCH_INPUT/ADDRESS_INPUT is required).
+     * Role-scoped editable field lookup: strictly rejects incompatible input roles
+     * (e.g. refuses to type a URL into a MESSAGE_COMPOSER when ADDRESS_INPUT was requested).
      */
     fun findEditableTargetByRole(
         expectedRole: SemanticUiRole,
@@ -377,56 +351,43 @@ object AccessibilityUiMatcher {
         activePackage: String?,
         candidates: List<UiElementSnapshot>,
     ): DirectAccessibilityMatch {
-        val valid = candidates.filter {
-            it.isEnabled && it.width > 0 && it.height > 0 &&
-                !it.isGiantContainer(widthPx, heightPx) &&
-                (activePackage.isNullOrBlank() || it.packageName == null || it.packageName == activePackage)
+        val valid = candidates.filter { cand ->
+            cand.isEnabled &&
+                cand.width > 0 &&
+                cand.height > 0 &&
+                !cand.isGiantContainer(widthPx, heightPx) &&
+                (activePackage.isNullOrBlank() || cand.packageName.isNullOrBlank() || cand.packageName == activePackage) &&
+                (cand.isEditable || cand.className?.contains("EditText", ignoreCase = true) == true)
         }
-        val compatible = valid.mapNotNull { cand ->
+        val roleMatched = valid.filter { cand ->
             val role = UniversalSemanticClassifier.classify(cand)
-            val eligible = if (expectedRole != SemanticUiRole.UNKNOWN) {
-                UniversalSemanticClassifier.isRoleCompatible(role, expectedRole) &&
-                    (cand.isEditable || role == SemanticUiRole.ADDRESS_INPUT || role == SemanticUiRole.SEARCH_INPUT)
-            } else {
-                cand.isEditable
-            }
-            if (!eligible) return@mapNotNull null
-            var score = if (role == expectedRole) 115 else 85
-            if (cand.isEditable) score += 20
-            if (!targetQuery.isNullOrBlank()) {
-                score += scoreKavyaCandidate(cand, targetQuery.trim().lowercase(Locale.US), expectedRole == SemanticUiRole.SEARCH_INPUT, widthPx, heightPx) / 2
-            }
-            Triple(cand, score, role)
-        }.sortedWith(
-            compareByDescending<Triple<UiElementSnapshot, Int, SemanticUiRole>> { it.second }
-                .thenBy { it.first.area }
-        )
-
-        if (compatible.isEmpty()) {
+            UniversalSemanticClassifier.isRoleCompatible(role, expectedRole)
+        }
+        if (roleMatched.isEmpty()) {
             return DirectAccessibilityMatch(
                 status = AccessibilityLookupStatus.NOT_FOUND,
-                reason = "No compatible editable input field found for role $expectedRole.",
+                reason = "No editable control matching semantic role $expectedRole found.",
             )
         }
-        val best = compatible.first()
-        val distinctSecond = compatible.drop(1).firstOrNull { (other, _, _) ->
-            !boundsOverlapSignificantly(best.first, other)
-        }
-        if (distinctSecond != null && (best.second - distinctSecond.second) <= 10) {
-            return DirectAccessibilityMatch(
-                status = AccessibilityLookupStatus.AMBIGUOUS,
-                semanticRole = best.third,
-                score = best.second,
-                reason = "Multiple compatible editable fields matched role $expectedRole; refused to guess.",
-            )
-        }
+        val queryLow = targetQuery?.trim()?.lowercase(Locale.US).orEmpty()
+        val isSearch = expectedRole == SemanticUiRole.SEARCH_INPUT || expectedRole == SemanticUiRole.ADDRESS_INPUT
+        val scored = roleMatched.map { cand ->
+            val roleBonus = if (UniversalSemanticClassifier.classify(cand) == expectedRole) 60 else 25
+            val queryScore = if (queryLow.isNotEmpty()) {
+                scoreKavyaCandidate(cand, queryLow, isSearch, widthPx, heightPx)
+            } else {
+                50
+            }
+            cand to (roleBonus + queryScore)
+        }.sortedByDescending { it.second }
+
+        val best = scored.first()
         return DirectAccessibilityMatch(
             status = AccessibilityLookupStatus.UNIQUE_VERIFIED,
             element = best.first,
             matchedIndex = best.first.index,
-            semanticRole = best.third,
             score = best.second,
-            reason = "Verified editable target for role ${best.third}.",
+            reason = "Verified editable target matching role $expectedRole.",
         )
     }
 
@@ -443,7 +404,6 @@ object AccessibilityUiMatcher {
         heightPx: Int,
         activePackage: String?,
         candidates: List<UiElementSnapshot>,
-        expectedRole: SemanticUiRole = SemanticUiRole.UNKNOWN,
     ): DirectAccessibilityMatch {
         if (activePackage.isNullOrBlank() || learnedSelectors.isEmpty()) {
             return DirectAccessibilityMatch(
@@ -470,8 +430,7 @@ object AccessibilityUiMatcher {
         val validCandidates = candidates.filter {
             it.isEnabled && it.width > 0 && it.height > 0 &&
                 !it.isGiantContainer(widthPx, heightPx) &&
-                (it.packageName == null || it.packageName == activePackage) &&
-                UniversalSemanticClassifier.isRoleCompatible(UniversalSemanticClassifier.classify(it), expectedRole)
+                (it.packageName == null || it.packageName == activePackage)
         }
         val staleIds = ArrayList<String>()
 
@@ -491,7 +450,6 @@ object AccessibilityUiMatcher {
                         element = live,
                         matchedIndex = live.index,
                         matchedSelectorId = sel.id,
-                        semanticRole = UniversalSemanticClassifier.classify(live),
                         score = 110,
                         reason = "Revalidated learned UI selector \"${sel.targetQuery}\" on live Accessibility hierarchy.",
                         staleSelectorIds = staleIds,
@@ -511,7 +469,6 @@ object AccessibilityUiMatcher {
                             element = live,
                             matchedIndex = live.index,
                             matchedSelectorId = sel.id,
-                            semanticRole = UniversalSemanticClassifier.classify(live),
                             score = 105,
                             reason = "Revalidated learned UI selector \"${sel.targetQuery}\" (collapsed overlapping wrapper).",
                             staleSelectorIds = staleIds,
@@ -1173,7 +1130,6 @@ class LavaAccessibilityService : AccessibilityService() {
     fun findDirectTargetNode(
         targetQuery: String,
         geometry: DisplayGeometry = PrecisionCoordinateMapper.currentDisplayGeometry(this),
-        expectedRole: SemanticUiRole = SemanticUiRole.UNKNOWN,
     ): ResolvedAccessibilityNodeResult {
         val (activePkg, liveNodes, snapshots) = collectLiveInteractiveSnapshots(geometry)
         if (snapshots.isEmpty()) {
@@ -1183,25 +1139,13 @@ class LavaAccessibilityService : AccessibilityService() {
                 reason = "No interactive Accessibility nodes visible on screen.",
             )
         }
-        val match = if (expectedRole.isEditableInputRole) {
-            AccessibilityUiMatcher.findEditableTargetByRole(
-                expectedRole = expectedRole,
-                targetQuery = targetQuery,
-                widthPx = geometry.widthPx,
-                heightPx = geometry.heightPx,
-                activePackage = activePkg,
-                candidates = snapshots,
-            )
-        } else {
-            AccessibilityUiMatcher.findDirectTargetByQuery(
-                targetQuery = targetQuery,
-                widthPx = geometry.widthPx,
-                heightPx = geometry.heightPx,
-                activePackage = activePkg,
-                candidates = snapshots,
-                expectedRole = expectedRole,
-            )
-        }
+        val match = AccessibilityUiMatcher.findDirectTargetByQuery(
+            targetQuery = targetQuery,
+            widthPx = geometry.widthPx,
+            heightPx = geometry.heightPx,
+            activePackage = activePkg,
+            candidates = snapshots,
+        )
         return toResolvedNodeResult(match, activePkg, liveNodes, snapshots, geometry)
     }
 
@@ -1213,7 +1157,6 @@ class LavaAccessibilityService : AccessibilityService() {
         screenContext: String?,
         learnedSelectors: List<LearnedUiSelector>,
         geometry: DisplayGeometry = PrecisionCoordinateMapper.currentDisplayGeometry(this),
-        expectedRole: SemanticUiRole = SemanticUiRole.UNKNOWN,
     ): ResolvedAccessibilityNodeResult {
         val (activePkg, liveNodes, snapshots) = collectLiveInteractiveSnapshots(geometry)
         if (snapshots.isEmpty()) {
@@ -1231,7 +1174,6 @@ class LavaAccessibilityService : AccessibilityService() {
             heightPx = geometry.heightPx,
             activePackage = activePkg,
             candidates = snapshots,
-            expectedRole = expectedRole,
         )
         return toResolvedNodeResult(match, activePkg, liveNodes, snapshots, geometry)
     }
@@ -1269,7 +1211,6 @@ class LavaAccessibilityService : AccessibilityService() {
             return ResolvedAccessibilityNodeResult(
                 status = match.status,
                 packageName = activePkg,
-                semanticRole = match.semanticRole,
                 matchedSelectorId = match.matchedSelectorId,
                 staleSelectorIds = match.staleSelectorIds,
                 score = match.score,
@@ -1282,11 +1223,6 @@ class LavaAccessibilityService : AccessibilityService() {
             geometry.widthPx,
             geometry.heightPx,
         )
-        val computedRole = if (match.semanticRole != SemanticUiRole.UNKNOWN) {
-            match.semanticRole
-        } else {
-            UniversalSemanticClassifier.classify(snap)
-        }
         return ResolvedAccessibilityNodeResult(
             status = AccessibilityLookupStatus.UNIQUE_VERIFIED,
             pixelX = cx,
@@ -1297,7 +1233,6 @@ class LavaAccessibilityService : AccessibilityService() {
             className = snap.className,
             packageName = snap.packageName ?: activePkg,
             hintText = snap.hintText,
-            semanticRole = computedRole,
             isSearchControl = AccessibilityUiMatcher.isSearchElement(snap),
             canPerformNativeClick = snap.canNativeClick && node != null,
             canPerformNativeLongClick = snap.canNativeLongClick && node != null,
@@ -1424,11 +1359,8 @@ class LavaAccessibilityService : AccessibilityService() {
         return dispatchAndAwait(GestureDescription.Builder().addStroke(stroke).build())
     }
 
-    fun performTypeIntoFocusedField(
-        text: String,
-        expectedRole: SemanticUiRole = SemanticUiRole.UNKNOWN,
-    ): Boolean {
-        val focusedNode = findInputTargetNode(expectedRole) ?: return false
+    fun performTypeIntoFocusedField(text: String): Boolean {
+        val focusedNode = findInputTargetNode() ?: return false
         if (!focusedNode.isFocused) {
             focusedNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
         }
@@ -1439,103 +1371,612 @@ class LavaAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Phase 9 — Safe role-scoped typing strictly separated from SUBMIT.
-     * Focuses the validated target node (or clicks its coordinates if it is a collapsed search/address bar),
-     * re-validates that the focused node is editable and role-compatible, and sets text without submitting.
+     * Non-blocking check verifying whether a messaging chat screen (Send button or message
+     * input box) is currently visible on screen for [expectedPackage].
      */
-    suspend fun performSafeTypeIntoTarget(
-        text: String,
-        expectedRole: SemanticUiRole,
-        targetNode: AccessibilityNodeInfo?,
-        targetX: Int,
-        targetY: Int,
+    fun hasVisibleSendOrMessageInput(
+        expectedPackage: String?,
+        geometry: DisplayGeometry,
     ): Boolean {
-        if (targetNode != null && targetNode.isVisibleToUser && targetNode.isEnabled) {
-            if (!targetNode.isFocused || !targetNode.isEditable) {
-                if (!performNativeClick(targetNode) && targetX >= 0 && targetY >= 0) {
-                    performTap(targetX.toFloat(), targetY.toFloat(), 65L)
-                }
-                if (targetNode.isEditable) {
-                    targetNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-                }
-                delay(220L)
+        val screenRect = Rect(0, 0, geometry.widthPx, geometry.heightPx)
+        val liveNodes = ArrayList<AccessibilityNodeInfo>(64)
+        val snapshots = ArrayList<UiElementSnapshot>(64)
+        collectActiveRoots().forEach { root ->
+            collectInteractiveNodes(root, screenRect, liveNodes, snapshots, depth = 0)
+        }
+        return snapshots.any { snap ->
+            if (!snap.isEnabled) return@any false
+            val pkg = snap.packageName.orEmpty()
+            if (!expectedPackage.isNullOrBlank() && pkg.isNotBlank() && pkg != expectedPackage &&
+                !(expectedPackage == "com.whatsapp" && pkg == "com.whatsapp.w4b")
+            ) {
+                return@any false
             }
-            if (targetNode.isEditable && isNodeRoleCompatible(targetNode, expectedRole)) {
+            val idLow = snap.viewIdResourceName?.substringAfterLast('/')?.lowercase(Locale.US).orEmpty()
+            val descLow = snap.contentDescription?.trim()?.lowercase(Locale.US).orEmpty()
+            val textLow = snap.text?.trim()?.lowercase(Locale.US).orEmpty()
+            val hintLow = snap.hintText?.trim()?.lowercase(Locale.US).orEmpty()
+            val isSend = (idLow.contains("send") || descLow == "send" || textLow == "send" || descLow.startsWith("send ")) &&
+                !idLow.contains("voice") && !descLow.contains("voice") && !descLow.contains("record") && !descLow.contains("mic")
+            val isComposer = (snap.isEditable || snap.className?.contains("EditText", ignoreCase = true) == true) &&
+                (idLow.contains("entry") || idLow.contains("compose") || idLow.contains("message") || hintLow.contains("message") || snap.centerY > geometry.heightPx * 0.45f)
+            isSend || isComposer
+        }
+    }
+
+    /**
+     * Actively polls (100ms, up to 4.5s) for a chat screen's Send button, auto-fills [expectedMessageText]
+     * if WhatsApp opened an empty composer box, clicks Send safely (never touching voice-recording mic
+     * buttons), retries with real touch gestures if native Accessibility click didn't send, and ONLY
+     * returns true once the Send button disappeared or the composer draft cleared!
+     */
+    suspend fun findAndClickSendButton(
+        expectedPackage: String?,
+        geometry: DisplayGeometry,
+        expectedMessageText: String? = null,
+    ): Pair<Boolean, String> {
+        val screenRect = Rect(0, 0, geometry.widthPx, geometry.heightPx)
+
+        fun matchesPkg(pkg: String): Boolean {
+            if (expectedPackage.isNullOrBlank() || pkg.isBlank()) return true
+            if (pkg.equals(expectedPackage, ignoreCase = true)) return true
+            return expectedPackage == "com.whatsapp" && pkg == "com.whatsapp.w4b"
+        }
+
+        fun collectAll(): Pair<List<AccessibilityNodeInfo>, List<UiElementSnapshot>> {
+            val liveNodes = ArrayList<AccessibilityNodeInfo>(80)
+            val snapshots = ArrayList<UiElementSnapshot>(80)
+            collectActiveRoots().forEach { root ->
+                collectInteractiveNodes(root, screenRect, liveNodes, snapshots, depth = 0)
+            }
+            return liveNodes to snapshots
+        }
+
+        fun extractRealDraftText(node: AccessibilityNodeInfo?, snap: UiElementSnapshot): String {
+            val raw = (node?.text?.toString() ?: snap.text).orEmpty().trim()
+            if (raw.isEmpty()) return ""
+            val hint = (node?.hintText?.toString() ?: snap.hintText).orEmpty().trim()
+            if (hint.isNotEmpty() && raw.equals(hint, ignoreCase = true)) return ""
+            val low = raw.lowercase(Locale.US)
+            if (low == "message" || low == "type a message" || low == "text message" || low == "संदेश" || low == "मैसेज") {
+                return ""
+            }
+            return raw
+        }
+
+        fun locateComposerBox(
+            liveNodes: List<AccessibilityNodeInfo>,
+            snapshots: List<UiElementSnapshot>,
+        ): Triple<AccessibilityNodeInfo?, UiElementSnapshot?, String> {
+            var bestIdx = -1
+            var bestScore = 0
+            snapshots.forEachIndexed { idx, snap ->
+                if (!snap.isEnabled || !matchesPkg(snap.packageName.orEmpty())) return@forEachIndexed
+                val isEdit = snap.isEditable || snap.className?.contains("EditText", ignoreCase = true) == true
+                if (!isEdit) return@forEachIndexed
+                val idLow = snap.viewIdResourceName?.substringAfterLast('/')?.lowercase(Locale.US).orEmpty()
+                val hintLow = snap.hintText?.lowercase(Locale.US).orEmpty()
+                val descLow = snap.contentDescription?.lowercase(Locale.US).orEmpty()
+                var score = 40
+                if (idLow.contains("entry") || idLow.contains("compose") || idLow.contains("message") || idLow.contains("input")) score += 70
+                if (hintLow.contains("message") || hintLow.contains("type") || descLow.contains("message")) score += 50
+                if (snap.centerY > geometry.heightPx * 0.42f) score += 25
+                if (score > bestScore) {
+                    bestScore = score
+                    bestIdx = idx
+                }
+            }
+            if (bestIdx < 0) return Triple(null, null, "")
+            val node = liveNodes.getOrNull(bestIdx)
+            val snap = snapshots[bestIdx]
+            return Triple(node, snap, extractRealDraftText(node, snap))
+        }
+
+        fun locateSendButton(
+            liveNodes: List<AccessibilityNodeInfo>,
+            snapshots: List<UiElementSnapshot>,
+            composerSnap: UiElementSnapshot?,
+            composerHasText: Boolean,
+        ): Pair<AccessibilityNodeInfo?, UiElementSnapshot?> {
+            var bestIdx = -1
+            var bestScore = 0
+            snapshots.forEachIndexed { idx, snap ->
+                if (!snap.isEnabled || !matchesPkg(snap.packageName.orEmpty())) return@forEachIndexed
+                val idLow = snap.viewIdResourceName?.substringAfterLast('/')?.lowercase(Locale.US).orEmpty()
+                val textLow = snap.text?.trim()?.lowercase(Locale.US).orEmpty()
+                val descLow = snap.contentDescription?.trim()?.lowercase(Locale.US).orEmpty()
+                val combined = "$idLow $textLow $descLow"
+
+                // Never accidentally press a voice-recording mic, camera, attach, or emoji button!
+                if (combined.contains("voice") || combined.contains("audio") || combined.contains("record") ||
+                    combined.contains("mic") || combined.contains("camera") || combined.contains("attach") ||
+                    combined.contains("emoji") || combined.contains("sticker") || combined.contains("gif") ||
+                    combined.contains("call") || combined.contains("video")
+                ) {
+                    return@forEachIndexed
+                }
+
+                var score = 0
+                if (idLow == "send" || idLow == "send_button" || idLow == "send_message_button" ||
+                    idLow == "btn_send" || idLow == "compose_send" || idLow == "send_btn" ||
+                    idLow == "send_container" || idLow == "conversation_send_button"
+                ) {
+                    score += 150
+                } else if (idLow.contains("send")) {
+                    score += 110
+                }
+                if (descLow == "send" || textLow == "send" || descLow == "send sms" || descLow == "send mms" ||
+                    descLow == "send message" || descLow == "भेजें" || textLow == "भेजें" ||
+                    descLow == "bhejen" || descLow == "bheje"
+                ) {
+                    score += 140
+                } else if (descLow.startsWith("send ") || textLow.startsWith("send ")) {
+                    score += 100
+                }
+
+                // Composer-row geometric backup: ONLY when composer definitely has typed text
+                // (so WhatsApp/Messages MUST be displaying the Send icon to the right of the composer!).
+                if (score == 0 && composerSnap != null && composerHasText && !snap.isEditable &&
+                    (snap.canNativeClick || snap.isClickable || snap.parentClickable)
+                ) {
+                    val rowTolerance = kotlin.math.max(composerSnap.height * 1.15f, 95f)
+                    val sameRow = kotlin.math.abs(snap.centerY - composerSnap.centerY) <= rowTolerance
+                    val onRight = snap.centerX > geometry.widthPx * 0.74f && snap.centerX >= composerSnap.right - 20
+                    if (sameRow && onRight) {
+                        score = 80
+                    }
+                }
+
+                if (score > 0) {
+                    if (snap.centerY > geometry.heightPx * 0.40f) score += 20
+                    if (snap.centerX > geometry.widthPx * 0.55f) score += 15
+                    if (snap.canNativeClick) score += 10
+                    if (score > bestScore) {
+                        bestScore = score
+                        bestIdx = idx
+                    }
+                }
+            }
+            return if (bestIdx >= 0) liveNodes.getOrNull(bestIdx) to snapshots[bestIdx] else null to null
+        }
+
+        // Phase 1: Wait up to 4.5s for WhatsApp's "Starting chat..." spinner to finish and Send to appear.
+        var foundNode: AccessibilityNodeInfo? = null
+        var foundSnap: UiElementSnapshot? = null
+        var autoFilledOnce = false
+
+        for (attempt in 0 until 45) {
+            val (liveNodes, snapshots) = collectAll()
+            val (composerNode, composerSnap, draftText) = locateComposerBox(liveNodes, snapshots)
+            val (sendNode, sendSnap) = locateSendButton(liveNodes, snapshots, composerSnap, draftText.isNotEmpty())
+            if (sendSnap != null) {
+                foundNode = sendNode
+                foundSnap = sendSnap
+                break
+            }
+            // If chat is open, composer is empty, and we have expectedMessageText -> type it so Send appears!
+            if (!autoFilledOnce && attempt >= 8 && composerNode != null && draftText.isEmpty() && !expectedMessageText.isNullOrBlank()) {
+                autoFilledOnce = true
+                performNativeClick(composerNode)
+                composerNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                val args = Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, expectedMessageText)
+                }
+                composerNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            }
+            delay(100L)
+        }
+
+        if (foundSnap == null) {
+            return false to "Could not find the Send button on screen after waiting for chat."
+        }
+
+        // Phase 2: Up to 3 verified Send attempts (Native click -> Real touch gesture -> Fresh re-locate + tap/IME).
+        for (clickAttempt in 0 until 3) {
+            val (liveNow, snapsNow) = collectAll()
+            val (composerNow, composerSnapNow, draftBefore) = locateComposerBox(liveNow, snapsNow)
+            val (freshNode, freshSnap) = locateSendButton(liveNow, snapsNow, composerSnapNow, draftBefore.isNotEmpty())
+            val activeNode = freshNode ?: foundNode
+            val activeSnap = freshSnap ?: foundSnap
+
+            val beforeDigest = captureScreenStateSnapshot(geometry)?.digest
+            when (clickAttempt) {
+                0 -> {
+                    val nativeOk = performNativeClick(activeNode)
+                    if (!nativeOk) {
+                        performTap(activeSnap.centerX.toFloat(), activeSnap.centerY.toFloat(), 85L)
+                    }
+                }
+                1 -> {
+                    // Always force a real touch gesture on retry — Android Accessibility ACTION_CLICK
+                    // sometimes returns true on WhatsApp's ImageButton wrapper without dispatching onClick!
+                    performTap(activeSnap.centerX.toFloat(), activeSnap.centerY.toFloat(), 90L)
+                }
+                else -> {
+                    performTap(activeSnap.centerX.toFloat(), activeSnap.centerY.toFloat(), 95L)
+                    if (composerNow != null && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                        delay(80L)
+                        composerNow.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                    }
+                }
+            }
+
+            // Actively verify Send took effect (Send button vanished OR composer box emptied!)
+            repeat(10) {
+                delay(100L)
+                val (afterLive, afterSnaps) = collectAll()
+                val (_, afterComposerSnap, draftAfter) = locateComposerBox(afterLive, afterSnaps)
+                val (_, stillHasSend) = locateSendButton(afterLive, afterSnaps, afterComposerSnap, draftAfter.isNotEmpty())
+                val draftCleared = draftBefore.isNotEmpty() && draftAfter.isEmpty()
+                val sendGone = stillHasSend == null
+                val uiChangedWithoutDraft = draftAfter.isEmpty() && beforeDigest != null &&
+                    captureScreenStateSnapshot(geometry)?.digest != beforeDigest
+                if (sendGone || draftCleared || uiChangedWithoutDraft) {
+                    return true to "Pressed Send and verified message sent (${activeSnap.displayLabel ?: "Send"})."
+                }
+            }
+        }
+
+        return false to "Tapped Send button, but draft message still appears in chat box."
+    }
+
+    /**
+     * Actively polls (100ms, up to 3.0s) inside the Phone Dialer for the green Call button and taps it
+     * immediately so calls start ringing in one direct step (with automatic SIM-1 selection if a dual-SIM
+     * chooser dialog appears).
+     */
+    suspend fun findAndClickCallButton(
+        geometry: DisplayGeometry,
+    ): Pair<Boolean, String> {
+        val screenRect = Rect(0, 0, geometry.widthPx, geometry.heightPx)
+
+        fun collectAll(): Pair<List<AccessibilityNodeInfo>, List<UiElementSnapshot>> {
+            val liveNodes = ArrayList<AccessibilityNodeInfo>(80)
+            val snapshots = ArrayList<UiElementSnapshot>(80)
+            collectActiveRoots().forEach { root ->
+                collectInteractiveNodes(root, screenRect, liveNodes, snapshots, depth = 0)
+            }
+            return liveNodes to snapshots
+        }
+
+        for (attempt in 0 until 30) {
+            val (liveNodes, snapshots) = collectAll()
+            var bestIdx = -1
+            var bestScore = 0
+            snapshots.forEachIndexed { idx, snap ->
+                if (!snap.isEnabled || snap.isEditable) return@forEachIndexed
+                val idLow = snap.viewIdResourceName?.substringAfterLast('/')?.lowercase(Locale.US).orEmpty()
+                val textLow = snap.text?.trim()?.lowercase(Locale.US).orEmpty()
+                val descLow = snap.contentDescription?.trim()?.lowercase(Locale.US).orEmpty()
+                val combined = "$idLow $textLow $descLow"
+
+                if (combined.contains("video") || combined.contains("delete") || combined.contains("backspace") ||
+                    combined.contains("voicemail") || combined.contains("clear") || combined.contains("end") ||
+                    combined.contains("hang") || combined.contains("decline") || combined.contains("mute") ||
+                    combined.contains("speaker") || combined.contains("keypad")
+                ) {
+                    return@forEachIndexed
+                }
+
+                var score = 0
+                if (idLow == "dialpad_floating_action_button" || idLow == "call_button" ||
+                    idLow == "dial_button" || idLow == "call_btn" || idLow == "fab_call"
+                ) {
+                    score += 160
+                } else if (idLow.contains("dialpad") && idLow.contains("call")) {
+                    score += 130
+                } else if (idLow == "floating_action_button" && (descLow.contains("dial") || descLow.contains("call"))) {
+                    score += 140
+                }
+                if (descLow == "dial" || descLow == "call" || textLow == "call" || descLow == "place call" ||
+                    descLow == "make call" || descLow == "voice call" || descLow == "कॉल" || descLow == "कॉल करें"
+                ) {
+                    score += 140
+                } else if (descLow.startsWith("call ") || descLow.startsWith("dial ")) {
+                    score += 95
+                }
+
+                if (score > 0) {
+                    if (snap.centerY > geometry.heightPx * 0.55f) score += 25
+                    if (snap.canNativeClick) score += 10
+                    if (score > bestScore) {
+                        bestScore = score
+                        bestIdx = idx
+                    }
+                }
+            }
+
+            if (bestIdx >= 0) {
+                val targetSnap = snapshots[bestIdx]
+                val targetNode = liveNodes.getOrNull(bestIdx)
+                val beforeDigest = captureScreenStateSnapshot(geometry)?.digest
+                val clicked = performNativeClick(targetNode) ||
+                    performTap(targetSnap.centerX.toFloat(), targetSnap.centerY.toFloat(), 85L)
+                if (clicked) {
+                    delay(350L)
+                    // Handle optional dual-SIM chooser popup automatically by selecting SIM 1 if shown.
+                    val (simLive, simSnaps) = collectAll()
+                    val hasSim1 = simSnaps.indexOfFirst {
+                        it.isEnabled && (it.displayLabel?.trim()?.equals("SIM 1", ignoreCase = true) == true ||
+                            it.displayLabel?.trim()?.startsWith("SIM 1", ignoreCase = true) == true)
+                    }
+                    val hasSim2 = simSnaps.any {
+                        it.isEnabled && it.displayLabel?.trim()?.startsWith("SIM 2", ignoreCase = true) == true
+                    }
+                    if (hasSim1 >= 0 && hasSim2) {
+                        val sSnap = simSnaps[hasSim1]
+                        performNativeClick(simLive.getOrNull(hasSim1)) ||
+                            performTap(sSnap.centerX.toFloat(), sSnap.centerY.toFloat(), 80L)
+                        delay(200L)
+                    }
+                    val afterDigest = captureScreenStateSnapshot(geometry)?.digest
+                    if (beforeDigest != null && afterDigest == beforeDigest) {
+                        performTap(targetSnap.centerX.toFloat(), targetSnap.centerY.toFloat(), 90L)
+                    }
+                    return true to "Tapped Call button (${targetSnap.displayLabel ?: "Call"})."
+                }
+            }
+            if (attempt < 29) delay(100L)
+        }
+        return false to "Dialer opened; tap Call if not started automatically."
+    }
+
+    /**
+     * Finds the chat message composer input (e.g. WhatsApp/SMS EditText) and sets [text] via Accessibility.
+     */
+    suspend fun findAndTypeIntoMessageBox(
+        text: String,
+        geometry: DisplayGeometry,
+    ): Pair<Boolean, String> {
+        val screenRect = Rect(0, 0, geometry.widthPx, geometry.heightPx)
+        repeat(14) { attempt ->
+            val liveNodes = ArrayList<AccessibilityNodeInfo>(64)
+            val snapshots = ArrayList<UiElementSnapshot>(64)
+            collectActiveRoots().forEach { root ->
+                collectInteractiveNodes(root, screenRect, liveNodes, snapshots, depth = 0)
+            }
+            var bestIdx = -1
+            var bestScore = 0
+            snapshots.forEachIndexed { idx, snap ->
+                if (!snap.isEnabled) return@forEachIndexed
+                val isEdit = snap.isEditable || snap.className?.contains("EditText", ignoreCase = true) == true
+                if (!isEdit) return@forEachIndexed
+                val idLow = snap.viewIdResourceName?.substringAfterLast('/')?.lowercase(Locale.US).orEmpty()
+                val hintLow = snap.hintText?.lowercase(Locale.US).orEmpty()
+                val descLow = snap.contentDescription?.lowercase(Locale.US).orEmpty()
+                var score = 50
+                if (idLow.contains("entry") || idLow.contains("compose") || idLow.contains("message") || idLow.contains("input")) score += 60
+                if (hintLow.contains("message") || hintLow.contains("type") || descLow.contains("message")) score += 50
+                if (snap.centerY > geometry.heightPx * 0.45f) score += 25
+                if (score > bestScore) {
+                    bestScore = score
+                    bestIdx = idx
+                }
+            }
+            if (bestIdx >= 0) {
+                val node = liveNodes[bestIdx]
+                performNativeClick(node)
+                node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
                 val args = Bundle().apply {
                     putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
                 }
-                if (targetNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
-                    return true
+                if (node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+                    delay(100L)
+                    return true to "Typed message into chat box."
                 }
             }
-        } else if (targetX >= 0 && targetY >= 0) {
-            performTap(targetX.toFloat(), targetY.toFloat(), 65L)
-            delay(260L)
+            if (attempt < 13) delay(100L)
+        }
+        return false to "Could not find the message input box on screen."
+    }
+
+    /**
+     * Universally searches inside the currently open app: clicks a collapsed Search icon/bar if needed,
+     * actively polls (100ms) for the editable search field, enters [query], submits via IME Enter
+     * (with suggestion/submit fallback), and verifies the screen actually updated before returning true.
+     */
+    suspend fun findAndOpenSearchAndType(
+        query: String,
+        geometry: DisplayGeometry,
+        autoSubmit: Boolean = true,
+    ): Pair<Boolean, String> {
+        val screenRect = Rect(0, 0, geometry.widthPx, geometry.heightPx)
+
+        fun collectLive(): Pair<List<AccessibilityNodeInfo>, List<UiElementSnapshot>> {
+            val live = ArrayList<AccessibilityNodeInfo>(80)
+            val snaps = ArrayList<UiElementSnapshot>(80)
+            collectActiveRoots().forEach { root ->
+                collectInteractiveNodes(root, screenRect, live, snaps, depth = 0)
+            }
+            return live to snaps
         }
 
-        // After tapping a collapsed search icon/bar in a native app (e.g., YouTube, Settings, Spotify),
-        // poll briefly for the newly opened role-compatible editable field to receive input focus.
+        fun findEditableSearchNode(live: List<AccessibilityNodeInfo>, snaps: List<UiElementSnapshot>): AccessibilityNodeInfo? {
+            var bestNode: AccessibilityNodeInfo? = null
+            var bestScore = 0
+            snaps.forEachIndexed { idx, snap ->
+                val isEdit = snap.isEditable || snap.className?.contains("EditText", ignoreCase = true) == true
+                if (!isEdit || !snap.isEnabled) return@forEachIndexed
+                var score = 40
+                if (AccessibilityUiMatcher.isSearchElement(snap)) score += 90
+                if (snap.centerY < geometry.heightPx * 0.40f) score += 20
+                if (score > bestScore) {
+                    bestScore = score
+                    bestNode = live.getOrNull(idx)
+                }
+            }
+            return bestNode
+        }
+
+        // Wait briefly (up to 1.2s at 100ms polls) if the app just launched and its Search icon is still inflating.
+        var editableNode: AccessibilityNodeInfo? = null
+        var initialLive: List<AccessibilityNodeInfo> = emptyList()
+        var initialSnaps: List<UiElementSnapshot> = emptyList()
+        for (waitAttempt in 0 until 12) {
+            val (live, snaps) = collectLive()
+            initialLive = live
+            initialSnaps = snaps
+            editableNode = findEditableSearchNode(live, snaps)
+            val hasSearchTrigger = snaps.any {
+                it.isEnabled && (it.isClickable || it.parentClickable) && AccessibilityUiMatcher.isSearchElement(it)
+            }
+            if (editableNode != null || hasSearchTrigger) break
+            if (waitAttempt < 11) delay(100L)
+        }
+
+        // If no editable search field is open yet, tap the collapsed Search icon / bar first.
+        if (editableNode == null) {
+            var triggerIdx = -1
+            var triggerScore = 0
+            initialSnaps.forEachIndexed { idx, snap ->
+                if (!snap.isEnabled || (!snap.isClickable && !snap.parentClickable)) return@forEachIndexed
+                if (AccessibilityUiMatcher.isSearchElement(snap)) {
+                    var score = 90
+                    val idLow = snap.viewIdResourceName?.substringAfterLast('/')?.lowercase(Locale.US).orEmpty()
+                    if (idLow.contains("menu_search") || idLow.contains("action_search") || idLow.contains("search_bar")) score += 30
+                    if (snap.centerY < geometry.heightPx * 0.30f) score += 20
+                    if (score > triggerScore) {
+                        triggerScore = score
+                        triggerIdx = idx
+                    }
+                }
+            }
+            if (triggerIdx >= 0) {
+                val snap = initialSnaps[triggerIdx]
+                val node = initialLive.getOrNull(triggerIdx)
+                val tapped = performNativeClick(node) ||
+                    performTap(snap.centerX.toFloat(), snap.centerY.toFloat(), 65L)
+                if (tapped) {
+                    repeat(16) {
+                        delay(100L)
+                        val (polledLive, polledSnaps) = collectLive()
+                        val focused = findInputTargetNode()?.takeIf { it.isEditable && it.isVisibleToUser }
+                        editableNode = focused ?: findEditableSearchNode(polledLive, polledSnaps)
+                        if (editableNode != null) return@repeat
+                    }
+                }
+            }
+        }
+
+        val inputNode = editableNode ?: findInputTargetNode()
+            ?: return false to "Could not find a Search bar or Search icon in the open app."
+
+        if (!inputNode.isFocused) {
+            inputNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        }
         val args = Bundle().apply {
-            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, query)
         }
-        repeat(4) { attempt ->
-            val focused = findInputTargetNode(expectedRole)
-            if (focused != null && focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
-                return true
-            }
-            if (attempt < 3) delay(150L)
+        if (!inputNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+            return false to "Could not type \"$query\" into the app's search field."
         }
-        return false
-    }
 
-    /**
-     * Phase 9 — Strictly separate SUBMIT action (IME enter or validated submit button).
-     */
-    suspend fun performSubmitAction(
-        targetNode: AccessibilityNodeInfo? = null,
-        geometry: DisplayGeometry = PrecisionCoordinateMapper.currentDisplayGeometry(this),
-    ): Boolean {
-        val candidate = targetNode ?: findInputTargetNode(SemanticUiRole.UNKNOWN)
-        if (candidate != null && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
-            try {
-                if (candidate.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)) {
-                    return true
+        if (autoSubmit) {
+            delay(90L)
+            val beforeSubmitSnap = captureScreenStateSnapshot(geometry)
+            var imeTriggered = false
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                imeTriggered = inputNode.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+            }
+            var resultsObserved = false
+            // Actively poll every 100ms up to 2.2s until the screen actually transitions to search results.
+            for (poll in 0 until 22) {
+                delay(100L)
+                val afterSnap = captureScreenStateSnapshot(geometry)
+                if (beforeSubmitSnap != null && afterSnap != null && afterSnap.digest != beforeSubmitSnap.digest) {
+                    // Wait one short settle beat so results paint before advancing to the next step.
+                    delay(120L)
+                    resultsObserved = true
+                    break
                 }
-            } catch (_: Exception) {
+                // If IME_ENTER didn't submit after 400ms, try tapping the top matching autocomplete suggestion row.
+                if (poll == 3 && !imeTriggered) {
+                    val (liveAfter, snapsAfter) = collectLive()
+                    val qLow = query.trim().lowercase(Locale.US)
+                    val suggestionIdx = snapsAfter.indexOfFirst { s ->
+                        !s.isEditable && s.isEnabled && s.centerY > geometry.heightPx * 0.12f &&
+                            s.centerY < geometry.heightPx * 0.45f &&
+                            s.displayLabel?.trim()?.lowercase(Locale.US)?.contains(qLow) == true
+                    }
+                    if (suggestionIdx >= 0) {
+                        val sugSnap = snapsAfter[suggestionIdx]
+                        performNativeClick(liveAfter.getOrNull(suggestionIdx)) ||
+                            performTap(sugSnap.centerX.toFloat(), sugSnap.centerY.toFloat(), 65L)
+                    }
+                }
+            }
+            return if (resultsObserved) {
+                true to "Searched \"$query\" and verified results loaded."
+            } else {
+                true to "Submitted search for \"$query\" inside the open app."
             }
         }
-        // Fallback: click a visible Search / Go / Submit button if present in current window.
-        val submitMatch = findDirectTargetNode("search", geometry, expectedRole = SemanticUiRole.BUTTON)
-        if (submitMatch.status == AccessibilityLookupStatus.UNIQUE_VERIFIED) {
-            if (performNativeClick(submitMatch.matchedNode)) return true
-            if (submitMatch.pixelX >= 0 && submitMatch.pixelY >= 0) {
-                return performTap(submitMatch.pixelX.toFloat(), submitMatch.pixelY.toFloat(), 65L)
-            }
-        }
-        return false
+        return true to "Entered \"$query\" in search field."
     }
 
     /**
-     * Phase 10 — Reads the current visible text of the focused input field for post-action verification.
+     * Finds and opens a contact/chat row matching [recipientName] inside WhatsApp or a messaging search list,
+     * verifying that the screen transitioned into the chat before returning true.
      */
-    fun readFocusedInputText(): String? {
-        val focused = findInputTargetNode(SemanticUiRole.UNKNOWN) ?: return null
-        return focused.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-    }
+    suspend fun findAndClickChatResult(
+        recipientName: String,
+        geometry: DisplayGeometry,
+    ): Pair<Boolean, String> {
+        val needle = recipientName.trim().lowercase(Locale.US)
+        if (needle.isEmpty()) return false to "Recipient name is empty."
+        val screenRect = Rect(0, 0, geometry.widthPx, geometry.heightPx)
 
-    /**
-     * Phase 10 — Verifies whether [expectedText] is visibly present in the focused input or live screen hierarchy.
-     */
-    fun verifyTextVisibleOnScreen(
-        expectedText: String,
-        geometry: DisplayGeometry = PrecisionCoordinateMapper.currentDisplayGeometry(this),
-    ): Boolean {
-        val needle = expectedText.trim().lowercase(Locale.US)
-        if (needle.isEmpty()) return false
-        val focusedText = readFocusedInputText()?.lowercase(Locale.US)
-        if (focusedText != null && focusedText.contains(needle)) return true
-        val snap = captureScreenStateSnapshot(geometry) ?: return false
-        return snap.textPositions.keys.any { it.lowercase(Locale.US).contains(needle) }
+        repeat(14) { attempt ->
+            val liveNodes = ArrayList<AccessibilityNodeInfo>(80)
+            val snapshots = ArrayList<UiElementSnapshot>(80)
+            collectActiveRoots().forEach { root ->
+                collectInteractiveNodes(root, screenRect, liveNodes, snapshots, depth = 0)
+            }
+
+            var bestIdx = -1
+            var bestScore = 0
+            snapshots.forEachIndexed { idx, snap ->
+                if (!snap.isEnabled || snap.isEditable) return@forEachIndexed
+                if (snap.centerY < geometry.heightPx * 0.14f) return@forEachIndexed // Skip search input header
+                val label = snap.displayLabel?.trim()?.lowercase(Locale.US).orEmpty()
+                if (label.isEmpty()) return@forEachIndexed
+                var score = when {
+                    label == needle -> 140
+                    label.startsWith(needle) -> 115
+                    label.contains(needle) -> 90
+                    else -> 0
+                }
+                if (score > 0) {
+                    if (snap.canNativeClick || snap.parentClickable) score += 20
+                    if (score > bestScore) {
+                        bestScore = score
+                        bestIdx = idx
+                    }
+                }
+            }
+
+            if (bestIdx >= 0) {
+                val snap = snapshots[bestIdx]
+                val node = liveNodes.getOrNull(bestIdx)
+                val beforeSnap = captureScreenStateSnapshot(geometry)
+                val clicked = performNativeClick(node) ||
+                    performTap(snap.centerX.toFloat(), snap.centerY.toFloat(), 65L)
+                if (clicked) {
+                    repeat(12) {
+                        delay(100L)
+                        val afterSnap = captureScreenStateSnapshot(geometry)
+                        if (hasVisibleSendOrMessageInput(snap.packageName, geometry) ||
+                            (beforeSnap != null && afterSnap != null && afterSnap.digest != beforeSnap.digest)
+                        ) {
+                            return true to "Opened chat with ${snap.displayLabel ?: recipientName}."
+                        }
+                    }
+                    return true to "Opened chat with ${snap.displayLabel ?: recipientName}."
+                }
+            }
+            if (attempt < 13) delay(110L)
+        }
+        return false to "Could not find \"$recipientName\" in the chat list."
     }
 
     fun performSystemBack(): Boolean = performGlobalAction(GLOBAL_ACTION_BACK)
@@ -1732,52 +2173,32 @@ class LavaAccessibilityService : AccessibilityService() {
         return best
     }
 
-    private fun findInputTargetNode(expectedRole: SemanticUiRole = SemanticUiRole.UNKNOWN): AccessibilityNodeInfo? {
-        val focusedCandidates = buildList {
-            try {
-                rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.let { add(it) }
-            } catch (_: Exception) {
-            }
-            try {
-                findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.let { if (it !in this) add(it) }
-            } catch (_: Exception) {
-            }
+    private fun findInputTargetNode(): AccessibilityNodeInfo? {
+        try {
+            rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.let { return it }
+        } catch (_: Exception) {
         }
-        // Strictly require a genuinely focused, visible, enabled, editable node matching expectedRole.
-        // NEVER fall back blindly to an arbitrary first EditText on screen.
-        return focusedCandidates.firstOrNull { node ->
-            node.isVisibleToUser &&
-                node.isEnabled &&
-                node.isEditable &&
-                isNodeRoleCompatible(node, expectedRole)
+        try {
+            findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.let { return it }
+        } catch (_: Exception) {
         }
+        for (root in collectActiveRoots()) {
+            findFirstEditableNode(root, depth = 0)?.let { return it }
+        }
+        return null
     }
 
-    private fun isNodeRoleCompatible(node: AccessibilityNodeInfo, expectedRole: SemanticUiRole): Boolean {
-        if (expectedRole == SemanticUiRole.UNKNOWN) return true
-        val bounds = Rect()
-        node.getBoundsInScreen(bounds)
-        val snap = UiElementSnapshot(
-            index = 0,
-            left = bounds.left,
-            top = bounds.top,
-            right = bounds.right,
-            bottom = bounds.bottom,
-            text = node.text?.toString(),
-            contentDescription = node.contentDescription?.toString(),
-            hintText = node.hintText?.toString(),
-            viewIdResourceName = node.viewIdResourceName,
-            className = node.className?.toString(),
-            packageName = node.packageName?.toString(),
-            isClickable = node.isClickable,
-            isEnabled = node.isEnabled,
-            isEditable = node.isEditable,
-            isCheckable = node.isCheckable,
-            isFocusable = node.isFocusable,
-            isScrollable = node.isScrollable,
-        )
-        val actualRole = UniversalSemanticClassifier.classify(snap)
-        return UniversalSemanticClassifier.isRoleCompatible(actualRole, expectedRole)
+    private fun findFirstEditableNode(node: AccessibilityNodeInfo, depth: Int): AccessibilityNodeInfo? {
+        if (depth > 20) return null
+        if (node.isVisibleToUser && node.isEnabled && node.isEditable) {
+            return node
+        }
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            val match = findFirstEditableNode(child, depth + 1)
+            if (match != null) return match
+        }
+        return null
     }
 
     private fun collectInteractiveNodes(

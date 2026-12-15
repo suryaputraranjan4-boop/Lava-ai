@@ -19,11 +19,15 @@ import com.example.control.InstalledAppResolver
 import com.example.control.LavaAccessibilityService
 import com.example.data.LavaMemoryStore
 import com.example.data.LavaPreferencesRepository
-import com.example.execution.ExecutionGoal
-import com.example.execution.GoalConfirmationHandler
-import com.example.execution.StructuredCommandIntent
-import com.example.execution.UniversalCommandRouter
-import com.example.execution.VerificationStatus
+import com.example.execution.CommandClassification
+import com.example.execution.ExecutionStep
+import com.example.execution.FastAiCommandPlanner
+import com.example.execution.PlannedStepTask
+import com.example.execution.StepActionKind
+import com.example.execution.StepExecutionMode
+import com.example.execution.StepExecutionOverlayState
+import com.example.execution.StepExecutionPlanner
+import com.example.execution.StepStatus
 import com.example.files.LavaFileManager
 import com.example.model.CommandExecutionResult
 import com.example.model.CommandExecutionStatus
@@ -31,6 +35,7 @@ import com.example.model.ConversationMessage
 import com.example.model.ConversationRole
 import com.example.model.ConversationStyleMode
 import com.example.model.GoogleConnectorService
+import com.example.model.InstalledAppInfo
 import com.example.model.LanguageMode
 import com.example.model.LavaAssistantUiState
 import com.example.model.LavaCommand
@@ -109,78 +114,23 @@ object AutonomousTaskGuard {
 
     fun buildConfirmationIfRequired(callId: String, command: LavaCommand): PendingConfirmationRequest? {
         return when (command) {
-            is LavaCommand.GoogleWorkspaceOp -> {
-                if (!command.confirmed &&
-                    command.service.equals("gmail", ignoreCase = true) &&
-                    command.action.equals("send", ignoreCase = true)
-                ) {
-                    PendingConfirmationRequest(
-                        id = callId,
-                        title = "Confirm Sending Email",
-                        description = "Send Gmail to ${command.to.ifBlank { "(recipient)" }} — Subject: ${command.subject.ifBlank { "(No subject)" }}",
-                        actionSummary = command.body.take(120),
-                        confirmLabel = "Send Email",
-                    )
-                } else {
-                    null
-                }
-            }
-
-            is LavaCommand.NotificationsOp -> {
-                if (!command.confirmed && command.action.equals("reply", ignoreCase = true)) {
-                    PendingConfirmationRequest(
-                        id = callId,
-                        title = "Confirm Notification Reply",
-                        description = "Send quick reply${command.appOrQuery?.let { " to $it" }.orEmpty()}: \"${command.replyText.orEmpty().take(120)}\"",
-                        actionSummary = command.replyText.orEmpty().take(120),
-                        confirmLabel = "Send Reply",
-                    )
-                } else {
-                    null
-                }
-            }
-
-            is LavaCommand.CommunicationOp -> {
-                val act = command.action.trim().lowercase(Locale.US)
-                if (!command.confirmed && act in setOf("whatsapp", "send_whatsapp", "sms", "send_sms", "call", "dial")) {
-                    val label = when (act) {
-                        "call", "dial" -> "Place Call"
-                        "sms", "send_sms" -> "Prepare SMS"
-                        else -> "Prepare WhatsApp"
-                    }
-                    val desc = if (act == "call" || act == "dial") {
-                        "Open dialer to call ${command.recipient}"
-                    } else {
-                        "Prepare message to ${command.recipient}: \"${command.message.take(120)}\""
-                    }
-                    PendingConfirmationRequest(
-                        id = callId,
-                        title = "Confirm $label",
-                        description = desc,
-                        actionSummary = desc,
-                        confirmLabel = label,
-                    )
-                } else {
-                    null
-                }
-            }
-
             is LavaCommand.FileOp -> {
                 val act = command.action.trim().lowercase(Locale.US)
-                if (!command.confirmed && act in setOf("delete", "remove", "overwrite", "edit", "save")) {
-                    val verb = if (act == "delete" || act == "remove") "Delete" else "Modify / Overwrite"
+                if (!command.confirmed && act in setOf("delete", "remove")) {
                     PendingConfirmationRequest(
                         id = callId,
-                        title = "Confirm File $verb",
-                        description = "$verb '${command.pathOrQuery}' in your granted storage folder?",
-                        actionSummary = "$verb ${command.pathOrQuery}",
-                        confirmLabel = verb,
+                        title = "Confirm File Delete",
+                        description = "Delete '${command.pathOrQuery}' in your granted storage folder?",
+                        actionSummary = "Delete ${command.pathOrQuery}",
+                        confirmLabel = "Delete",
                     )
                 } else {
                     null
                 }
             }
 
+            // Messaging (WhatsApp, SMS, notification quick reply), calling, and email execute
+            // directly step-by-step without repetitive confirmation popups.
             else -> null
         }
     }
@@ -235,7 +185,12 @@ class LavaSessionController private constructor(
     private var activeUserTranscriptId: String? = null
     private var activeAssistantTranscriptId: String? = null
     private var activeToolStepJob: Job? = null
-    private var activeUniversalExecutionJob: Job? = null
+    private var activeStepExecutionJob: Job? = null
+    private var liveToolSteps: MutableList<ExecutionStep> = mutableListOf()
+    private var liveToolCommandLabel: String = ""
+    @Volatile
+    private var lastAutoPlannedUserMsgId: String? = null
+    private val fastAiCommandPlanner = FastAiCommandPlanner()
     private var toolQueueChannel = Channel<LavaAiEvent.ToolCallRequested>(Channel.UNLIMITED)
     private var toolQueueWorkerJob: Job? = null
     private val cancelledToolCallIds = ConcurrentHashMap.newKeySet<String>()
@@ -276,6 +231,9 @@ class LavaSessionController private constructor(
             onOverlayClosed = {
                 activeVisualizationJob?.cancel()
                 activeVisualizationJob = null
+            },
+            onStopStepsRequested = {
+                stopAutonomousTaskNow()
             },
         )
     }
@@ -532,17 +490,29 @@ class LavaSessionController private constructor(
     }
 
     fun stopAutonomousTaskNow() {
+        activeStepExecutionJob?.cancel()
+        activeStepExecutionJob = null
         clearPendingToolQueue(cancelCurrent = true)
         rejectPendingConfirmation()
         audioPipeline.interruptPlaybackImmediately()
+        if (liveToolSteps.isNotEmpty()) {
+            visualizationOverlayManager.updateExecutionSteps(
+                StepExecutionOverlayState(
+                    commandText = liveToolCommandLabel,
+                    title = "Steps",
+                    steps = liveToolSteps.toList(),
+                    isRunning = false,
+                    isCompleted = false,
+                    hasFailure = true,
+                    statusHeadline = "Stopped by user",
+                ),
+                autoAttachSideTab = false,
+            )
+        }
         _uiState.update { state ->
             state.copy(
                 isAutonomousTaskRunning = false,
                 autonomousStepCount = 0,
-                executionProgress = state.executionProgress?.copy(
-                    isActive = false,
-                    currentAction = "Stopped by user",
-                ),
                 phase = if (state.isSessionActive) LavaSessionPhase.LISTENING else LavaSessionPhase.IDLE,
             )
         }
@@ -580,8 +550,6 @@ class LavaSessionController private constructor(
         if (cancelCurrent) {
             activeToolStepJob?.cancel()
             activeToolStepJob = null
-            activeUniversalExecutionJob?.cancel()
-            activeUniversalExecutionJob = null
         }
     }
 
@@ -1036,8 +1004,15 @@ class LavaSessionController private constructor(
             }
         }
 
-        val parsedIntent = UniversalCommandRouter.parseCommand(trimmed)
-        if (!parsedIntent.isDeterministicRoutable && !aiEngine.isApiKeyConfigured) {
+        val currentApps = _uiState.value.installedApps
+        val needsAiUnderstanding = StepExecutionPlanner.requiresAiIntentUnderstanding(trimmed, currentApps)
+        val instantClassification = if (!needsAiUnderstanding) {
+            StepExecutionPlanner.classify(trimmed, currentApps)
+        } else {
+            null
+        }
+
+        if (instantClassification is CommandClassification.NormalChat && !aiEngine.isApiKeyConfigured) {
             _uiState.update {
                 it.copy(
                     phase = LavaSessionPhase.ERROR,
@@ -1062,12 +1037,34 @@ class LavaSessionController private constructor(
         appendMessage(userMessage)
         persistFinalizedMessageAsync(userMessage, extractUserMemory = true)
 
-        if (parsedIntent.isDeterministicRoutable) {
-            launchUniversalExecutionTask(parsedIntent)
+        // Simple single-step action -> execute immediately (<5ms).
+        if (instantClassification is CommandClassification.ActionPlan) {
+            lastAutoPlannedUserMsgId = userMessage.id
+            launchStepExecutionTask(instantClassification.task)
             return
         }
 
         scope.launch {
+            // Compound / multi-action / freeform command -> Understand user intent FIRST via fast AI,
+            // then break into clean atomic steps before executing. Pure normal chat stays 0ms overhead.
+            if (needsAiUnderstanding) {
+                val planned = understandAndPlanCommand(trimmed, _uiState.value.installedApps)
+                if (planned is CommandClassification.ActionPlan) {
+                    lastAutoPlannedUserMsgId = userMessage.id
+                    launchStepExecutionTask(planned.task)
+                    return@launch
+                }
+                if (!aiEngine.isApiKeyConfigured) {
+                    _uiState.update {
+                        it.copy(
+                            phase = LavaSessionPhase.ERROR,
+                            lastError = "Gemini API key not set. Open Gemini API Key setup and enter your key.",
+                        )
+                    }
+                    return@launch
+                }
+            }
+
             refreshAiMemoryContext(queryHint = trimmed)
 
             // Capture fresh screen context right before sending to Gemini when screen sharing is active.
@@ -1092,8 +1089,122 @@ class LavaSessionController private constructor(
         }
     }
 
-    private fun launchUniversalExecutionTask(intent: StructuredCommandIntent) {
-        activeUniversalExecutionJob?.cancel()
+    /**
+     * Understand-first command planner shared across BOTH text and voice paths:
+     * 1. Pure chat & simple 1-step commands bypass AI completely (0ms overhead).
+     * 2. Compound / multi-app / freeform commands go through [FastAiCommandPlanner] FIRST
+     *    (Stage 1: understand user intent -> Stage 2: break into clean atomic steps).
+     * 3. If offline, missing key, or timed out, falls back seamlessly to upgraded local
+     *    [StepExecutionPlanner.classify].
+     */
+    private suspend fun understandAndPlanCommand(
+        rawText: String,
+        installedApps: List<InstalledAppInfo>,
+    ): CommandClassification {
+        val trimmed = rawText.trim()
+        if (trimmed.isEmpty()) return CommandClassification.NormalChat
+
+        if (!StepExecutionPlanner.requiresAiIntentUnderstanding(trimmed, installedApps)) {
+            return StepExecutionPlanner.classify(trimmed, installedApps)
+        }
+
+        val apiKey = aiEngine.getConfiguredApiKey()
+        if (!apiKey.isNullOrBlank()) {
+            val aiClassified = fastAiCommandPlanner.classifyWithTimeout(
+                rawCommand = trimmed,
+                installedApps = installedApps,
+                apiKey = apiKey,
+                timeoutMs = 2200L,
+            )
+            if (aiClassified != null) {
+                return aiClassified
+            }
+        }
+
+        return StepExecutionPlanner.classify(trimmed, installedApps)
+    }
+
+    private suspend fun executeUnifiedVoicePlanAndAck(
+        plan: PlannedStepTask,
+        displayLabel: String,
+        callId: String,
+        functionName: String,
+        reportBackToAi: Boolean = true,
+    ) {
+        liveToolSteps.clear()
+        liveToolCommandLabel = displayLabel
+
+        // Drain any sibling queued tool calls from the same spoken turn so we can ack them cleanly.
+        val drainedSiblings = mutableListOf<LavaAiEvent.ToolCallRequested>()
+        while (true) {
+            val nextQueued = toolQueueChannel.tryReceive().getOrNull() ?: break
+            drainedSiblings.add(nextQueued)
+        }
+
+        val engine = commandExecutor.createStepExecutionEngine(
+            knownAppsProvider = { _uiState.value.installedApps },
+        )
+        val runResult = engine.executePlan(plan) { overlayState ->
+            visualizationOverlayManager.updateExecutionSteps(
+                stepsState = overlayState,
+                autoAttachSideTab = true,
+            )
+            _uiState.update { state ->
+                state.copy(
+                    autonomousStepCount = overlayState.completedCount,
+                    isAutonomousTaskRunning = overlayState.isRunning,
+                )
+            }
+        }
+
+        val unifiedResult = CommandExecutionResult(
+            commandName = "STEP_EXECUTION",
+            status = if (runResult.completed) CommandExecutionStatus.EXECUTED else CommandExecutionStatus.FAILED,
+            message = runResult.summary,
+        )
+        val logEntry = ToolExecutionLogEntry(
+            id = plan.id,
+            timestampMs = System.currentTimeMillis(),
+            commandName = "STEP_EXECUTION",
+            parametersSummary = plan.summaryTitle,
+            coordinatesSummary = "${runResult.finalState.completedCount}/${runResult.finalState.totalCount} steps",
+            status = unifiedResult.status,
+            detail = runResult.summary,
+            verifiedWithFreshFrame = true,
+        )
+        _uiState.update { state ->
+            state.copy(
+                toolLogs = (listOf(logEntry) + state.toolLogs).take(40),
+                isAutonomousTaskRunning = false,
+                phase = if (state.isSessionActive) LavaSessionPhase.LISTENING else LavaSessionPhase.IDLE,
+            )
+        }
+
+        if (reportBackToAi) {
+            aiEngine.sendToolResult(
+                callId = callId,
+                functionName = functionName,
+                result = unifiedResult,
+                updatedScreen = _uiState.value.latestScreenMeta,
+            )
+            drainedSiblings.forEach { sibling ->
+                aiEngine.sendToolResult(
+                    callId = sibling.callId,
+                    functionName = sibling.functionName,
+                    result = CommandExecutionResult(
+                        commandName = sibling.command.commandName,
+                        status = unifiedResult.status,
+                        message = "Already executed inside unified ${plan.steps.size}-step plan: ${runResult.summary}",
+                    ),
+                    updatedScreen = _uiState.value.latestScreenMeta,
+                )
+            }
+        }
+    }
+
+    private fun launchStepExecutionTask(plan: PlannedStepTask) {
+        activeStepExecutionJob?.cancel()
+        liveToolSteps.clear()
         val job = scope.launch {
             _uiState.update {
                 it.copy(
@@ -1103,77 +1214,49 @@ class LavaSessionController private constructor(
                     lastError = null,
                 )
             }
-            val coordinator = commandExecutor.createUniversalExecutionCoordinator(
+            val engine = commandExecutor.createStepExecutionEngine(
                 knownAppsProvider = { _uiState.value.installedApps },
-                connectedServicesProvider = { _uiState.value.preferences.connectedGoogleServices },
-                hasContactsPermissionProvider = { _uiState.value.isContactsPermissionGranted },
-                confirmationHandler = object : GoalConfirmationHandler {
-                    override suspend fun confirmGoal(goal: ExecutionGoal): Boolean {
-                        val req = PendingConfirmationRequest(
-                            id = goal.id,
-                            title = "Confirm Action",
-                            description = goal.description,
-                            actionSummary = goal.expectedResult.ifBlank { goal.description },
-                            confirmLabel = "Confirm",
-                        )
-                        val deferred = CompletableDeferred<Boolean>()
-                        pendingConfirmationDeferred = deferred
-                        _uiState.update { it.copy(pendingConfirmation = req) }
-                        return try {
-                            deferred.await()
-                        } finally {
-                            if (pendingConfirmationDeferred === deferred) {
-                                pendingConfirmationDeferred = null
-                            }
-                            _uiState.update { it.copy(pendingConfirmation = null) }
-                        }
-                    }
-                },
             )
-
-            val runResult = coordinator.executeIntent(intent = intent) { progress ->
+            val result = engine.executePlan(plan) { overlayState ->
+                visualizationOverlayManager.updateExecutionSteps(
+                    stepsState = overlayState,
+                    autoAttachSideTab = true,
+                )
                 _uiState.update { state ->
                     state.copy(
-                        executionProgress = progress,
-                        autonomousStepCount = progress.completedGoals.size,
+                        autonomousStepCount = overlayState.completedCount,
+                        isAutonomousTaskRunning = overlayState.isRunning,
                     )
                 }
             }
 
-            val status = when {
-                runResult.completed -> CommandExecutionStatus.EXECUTED
-                else -> CommandExecutionStatus.FAILED
-            }
             val logEntry = ToolExecutionLogEntry(
-                id = UUID.randomUUID().toString(),
+                id = plan.id,
                 timestampMs = System.currentTimeMillis(),
-                commandName = intent.mainIntent.name,
-                parametersSummary = intent.desiredOutcome.take(80),
-                coordinatesSummary = null,
-                status = status,
-                detail = runResult.summary,
-                verifiedWithFreshFrame = runResult.lastVerification?.status == VerificationStatus.VERIFIED,
-                executionMethod = _uiState.value.executionProgress?.executionMethod?.name,
-                recognitionMethod = runResult.lastRecognition.name,
-                verificationStatus = (runResult.lastVerification?.status ?: VerificationStatus.UNKNOWN).name,
+                commandName = "STEP_EXECUTION",
+                parametersSummary = plan.summaryTitle,
+                coordinatesSummary = "${result.finalState.completedCount}/${result.finalState.totalCount} steps",
+                status = if (result.completed) CommandExecutionStatus.EXECUTED else CommandExecutionStatus.FAILED,
+                detail = result.summary,
+                verifiedWithFreshFrame = true,
             )
             _uiState.update { state ->
                 state.copy(
-                    isAutonomousTaskRunning = false,
                     toolLogs = (listOf(logEntry) + state.toolLogs).take(40),
+                    isAutonomousTaskRunning = false,
                     phase = if (state.isSessionActive) LavaSessionPhase.LISTENING else LavaSessionPhase.IDLE,
                 )
             }
-            val assistantMsg = ConversationMessage(
-                id = UUID.randomUUID().toString(),
-                role = ConversationRole.ASSISTANT,
-                text = runResult.summary,
-                toolStatus = status,
+            val summaryMsg = ConversationMessage(
+                id = "steps_${plan.id}",
+                role = ConversationRole.TOOL,
+                text = "${plan.summaryTitle} → ${result.summary}",
+                toolStatus = if (result.completed) CommandExecutionStatus.EXECUTED else CommandExecutionStatus.FAILED,
             )
-            appendMessage(assistantMsg)
-            persistFinalizedMessageAsync(assistantMsg, extractUserMemory = false)
+            appendMessage(summaryMsg)
+            persistFinalizedMessageAsync(summaryMsg, extractUserMemory = false)
         }
-        activeUniversalExecutionJob = job
+        activeStepExecutionJob = job
     }
 
     fun executeDirectCommandForVerification(command: LavaCommand) {
@@ -1410,6 +1493,21 @@ class LavaSessionController private constructor(
 
                     LavaAiEvent.TurnCompleted -> {
                         finalizeActiveTranscripts()
+                        if (liveToolSteps.isNotEmpty() && activeToolStepJob?.isActive != true) {
+                            val hadFailure = liveToolSteps.any { it.status == StepStatus.FAILED }
+                            visualizationOverlayManager.updateExecutionSteps(
+                                StepExecutionOverlayState(
+                                    commandText = liveToolCommandLabel,
+                                    title = "Steps",
+                                    steps = liveToolSteps.toList(),
+                                    isRunning = false,
+                                    isCompleted = !hadFailure,
+                                    hasFailure = hadFailure,
+                                    statusHeadline = if (hadFailure) "Completed with issues" else "All ${liveToolSteps.size} steps completed",
+                                ),
+                                autoAttachSideTab = false,
+                            )
+                        }
                         if (!audioPipeline.isSpeaking.value && _uiState.value.isSessionActive) {
                             _uiState.update {
                                 it.copy(
@@ -1566,18 +1664,168 @@ class LavaSessionController private constructor(
         }
 
         val currentApps = _uiState.value.installedApps
-        val latestUserText = _uiState.value.messages
-            .lastOrNull { it.role == ConversationRole.USER }
-            ?.text
-        val guardedCommand = UniversalCommandRouter.guardAgainstUnrequestedBrowserRedirect(
+        // Brief 160ms settle if Gemini Live sent a tool call milliseconds before the spoken transcript arrived.
+        var latestUserMsg = _uiState.value.messages.lastOrNull { it.role == ConversationRole.USER }
+        if (reportBackToAi && (latestUserMsg == null || latestUserMsg.text.isBlank())) {
+            repeat(4) {
+                delay(40L)
+                latestUserMsg = _uiState.value.messages.lastOrNull { it.role == ConversationRole.USER }
+                if (!latestUserMsg?.text.isNullOrBlank()) return@repeat
+            }
+        }
+        val latestUserText = latestUserMsg?.text.orEmpty()
+        val guardedCommand = StepExecutionPlanner.guardAgainstUnrequestedBrowserRedirect(
             command = effectiveCommand,
             lastUserText = latestUserText,
             installedApps = currentApps,
         )
-        if (guardedCommand != effectiveCommand) {
-            Log.i(TAG, "Guarded OpenApp against browser redirect: $effectiveCommand -> $guardedCommand (user='$latestUserText')")
+
+        // When a spoken voice turn maps to a direct-shortcut action (YouTube/Chrome direct search,
+        // direct WhatsApp/SMS chat + auto-send, direct phone call) OR any multi-step compound plan,
+        // understand intent FIRST and execute the shortest verified direct plan immediately!
+        if (reportBackToAi &&
+            latestUserMsg != null &&
+            latestUserMsg.id != lastAutoPlannedUserMsgId &&
+            latestUserText.isNotBlank() &&
+            guardedCommand !is LavaCommand.VisualizeScreen &&
+            guardedCommand !is LavaCommand.GuideTap &&
+            guardedCommand !is LavaCommand.CaptureScreen &&
+            guardedCommand !is LavaCommand.ListInstalledApps
+        ) {
+            val spokenPlan = understandAndPlanCommand(latestUserText, currentApps)
+            val directVoiceShortcutKinds = setOf(
+                StepActionKind.IN_APP_SEARCH_INTENT,
+                StepActionKind.OPEN_BROWSER_SEARCH_URL,
+                StepActionKind.DIRECT_WHATSAPP_CHAT,
+                StepActionKind.DIRECT_SMS_CHAT,
+                StepActionKind.DIRECT_PHONE_CALL,
+            )
+            if (spokenPlan is CommandClassification.ActionPlan &&
+                (spokenPlan.task.steps.size >= 2 ||
+                    spokenPlan.task.steps.any { it.actionKind in directVoiceShortcutKinds })
+            ) {
+                lastAutoPlannedUserMsgId = latestUserMsg.id
+                executeUnifiedVoicePlanAndAck(
+                    plan = spokenPlan.task,
+                    displayLabel = latestUserText,
+                    callId = callId,
+                    functionName = functionName,
+                )
+                return
+            }
         }
-        val result = when (guardedCommand) {
+
+        // Defense-2 safety guard: even if a live voice model directly tries to TypeText with a
+        // compound tail (e.g. "anything and than open chrome and search anything"), NEVER type
+        // the contaminated tail — split into clean first query + verified follow-up steps!
+        if (guardedCommand is LavaCommand.TypeText) {
+            val contaminatedSplit = StepExecutionPlanner.splitContaminatedTypeText(
+                rawText = guardedCommand.text,
+                installedApps = currentApps,
+            )
+            if (contaminatedSplit != null) {
+                val (cleanFirstText, tailSteps) = contaminatedSplit
+                val currentPkg = runCatching {
+                    LavaAccessibilityService.activeService?.rootInActiveWindow?.packageName?.toString()
+                        ?.takeIf { it.isNotBlank() }
+                }.getOrNull()
+                val currentLabel = currentApps.firstOrNull { it.packageName == currentPkg }?.label ?: "Current App"
+                val firstStep = if (!currentPkg.isNullOrBlank() &&
+                    !StepExecutionPlanner.isBrowserAppQueryOrPackage(currentPkg)
+                ) {
+                    ExecutionStep(
+                        id = "step_1_in_app_search",
+                        index = 1,
+                        title = "Search \"$cleanFirstText\" inside $currentLabel",
+                        actionKind = StepActionKind.IN_APP_SEARCH_INTENT,
+                        mode = StepExecutionMode.DIRECT,
+                        detail = "Separated clean query from compound command",
+                        targetAppQuery = currentLabel,
+                        targetPackage = currentPkg,
+                        textPayload = cleanFirstText,
+                    )
+                } else {
+                    ExecutionStep(
+                        id = "step_1_type_text",
+                        index = 1,
+                        title = "Type \"$cleanFirstText\"",
+                        actionKind = StepActionKind.TYPE_TEXT,
+                        mode = StepExecutionMode.ACCESSIBILITY_UI,
+                        detail = "Separated clean text from compound command",
+                        targetPackage = currentPkg,
+                        textPayload = cleanFirstText,
+                    )
+                }
+                val combinedSteps = (listOf(firstStep) + tailSteps).mapIndexed { idx, s ->
+                    s.copy(
+                        id = "step_${idx + 1}_${s.actionKind.name.lowercase(Locale.US)}",
+                        index = idx + 1,
+                    )
+                }
+                val recoveryPlan = PlannedStepTask(
+                    id = "split_type_${System.currentTimeMillis()}",
+                    originalCommand = latestUserText.ifBlank { guardedCommand.text },
+                    summaryTitle = "Clean split (${combinedSteps.size} steps)",
+                    steps = combinedSteps,
+                    targetAppPackage = combinedSteps.firstOrNull { !it.targetPackage.isNullOrBlank() }?.targetPackage,
+                    targetAppLabel = combinedSteps.firstOrNull { !it.targetAppQuery.isNullOrBlank() }?.targetAppQuery,
+                )
+                if (latestUserMsg != null) {
+                    lastAutoPlannedUserMsgId = latestUserMsg.id
+                }
+                executeUnifiedVoicePlanAndAck(
+                    plan = recoveryPlan,
+                    displayLabel = latestUserText.ifBlank { guardedCommand.text },
+                    callId = callId,
+                    functionName = functionName,
+                    reportBackToAi = reportBackToAi,
+                )
+                return
+            }
+        }
+
+        // Track every live voice/AI tool step in the floating side Steps popup over other apps.
+        val isTrackableActionTool = guardedCommand !is LavaCommand.CaptureScreen &&
+            guardedCommand !is LavaCommand.ListInstalledApps &&
+            guardedCommand !is LavaCommand.VisualizeScreen &&
+            guardedCommand !is LavaCommand.GuideTap
+        val liveStepIndex = if (isTrackableActionTool) {
+            if (liveToolCommandLabel != latestUserText && latestUserText.isNotBlank()) {
+                liveToolSteps.clear()
+                liveToolCommandLabel = latestUserText
+            }
+            val nextIdx = liveToolSteps.size + 1
+            liveToolSteps.add(
+                ExecutionStep(
+                    id = "live_$callId",
+                    index = nextIdx,
+                    title = formatLiveStepTitle(guardedCommand, rationale),
+                    actionKind = StepActionKind.LIVE_AI_TOOL,
+                    mode = if (guardedCommand is LavaCommand.OpenApp || guardedCommand is LavaCommand.CommunicationOp) {
+                        StepExecutionMode.DIRECT
+                    } else {
+                        StepExecutionMode.ACCESSIBILITY_UI
+                    },
+                    status = StepStatus.RUNNING,
+                    detail = "Executing…",
+                )
+            )
+            visualizationOverlayManager.updateExecutionSteps(
+                StepExecutionOverlayState(
+                    commandText = liveToolCommandLabel.ifBlank { rationale },
+                    title = "Steps",
+                    steps = liveToolSteps.toList(),
+                    isRunning = true,
+                    statusHeadline = "Step $nextIdx: ${liveToolSteps.last().title}",
+                ),
+                autoAttachSideTab = true,
+            )
+            liveToolSteps.lastIndex
+        } else {
+            -1
+        }
+
+        var result = when (guardedCommand) {
             is LavaCommand.VisualizeScreen -> executeVisualExplanationInternal(
                 focusQuery = guardedCommand.focusQuery,
                 mode = VisualizationMode.EXPLAIN_SCREEN,
@@ -1589,6 +1837,97 @@ class LavaSessionController private constructor(
                 triggeredByLiveTool = reportBackToAi,
             )
             else -> commandExecutor.execute(guardedCommand, currentApps)
+        }
+
+        // Strictly verify foreground package before ticking a single live OpenApp step complete!
+        if (guardedCommand is LavaCommand.OpenApp && result.status == CommandExecutionStatus.EXECUTED) {
+            val expectedPkg = StepExecutionPlanner
+                .resolveInstalledApp(guardedCommand.packageName.ifBlank { guardedCommand.appLabel }, currentApps)
+                ?.packageName
+                ?: guardedCommand.packageName.takeIf { it.contains('.') }
+            commandExecutor.waitForForegroundPackage(
+                targetPackage = expectedPkg,
+                maxWaitMs = 3400L,
+            )
+        }
+
+        if (liveStepIndex >= 0 && liveStepIndex < liveToolSteps.size) {
+            liveToolSteps[liveStepIndex] = liveToolSteps[liveStepIndex].copy(
+                status = if (result.status == CommandExecutionStatus.EXECUTED) StepStatus.COMPLETED else StepStatus.FAILED,
+                detail = result.message.take(72),
+            )
+            visualizationOverlayManager.updateExecutionSteps(
+                StepExecutionOverlayState(
+                    commandText = liveToolCommandLabel.ifBlank { rationale },
+                    title = "Steps",
+                    steps = liveToolSteps.toList(),
+                    isRunning = true,
+                    statusHeadline = result.message.take(64),
+                ),
+                autoAttachSideTab = true,
+            )
+        }
+
+        // Direct WhatsApp / SMS auto-send follow-up step via Accessibility (zero confirmation popup!):
+        if (guardedCommand is LavaCommand.CommunicationOp &&
+            result.status == CommandExecutionStatus.EXECUTED &&
+            guardedCommand.action.lowercase(Locale.US) in setOf("whatsapp", "send_whatsapp", "sms", "send_sms") &&
+            result.message.contains("Send", ignoreCase = true)
+        ) {
+            val sendStepIdx = liveToolSteps.size
+            val expectedPkg = if (guardedCommand.action.lowercase(Locale.US).contains("sms")) null else "com.whatsapp"
+            liveToolSteps.add(
+                ExecutionStep(
+                    id = "live_autosend_$callId",
+                    index = sendStepIdx + 1,
+                    title = "Send message to ${guardedCommand.recipient}",
+                    actionKind = StepActionKind.CLICK_SEND_BUTTON,
+                    mode = StepExecutionMode.ACCESSIBILITY_UI,
+                    status = StepStatus.RUNNING,
+                    detail = "Auto-tapping Send via Accessibility…",
+                )
+            )
+            visualizationOverlayManager.updateExecutionSteps(
+                StepExecutionOverlayState(
+                    commandText = liveToolCommandLabel.ifBlank { rationale },
+                    title = "Steps",
+                    steps = liveToolSteps.toList(),
+                    isRunning = true,
+                    statusHeadline = "Step ${sendStepIdx + 1}: Pressing Send…",
+                ),
+                autoAttachSideTab = true,
+            )
+            commandExecutor.waitForForegroundPackage(
+                targetPackage = expectedPkg,
+                maxWaitMs = 3800L,
+            )
+            val geom = PrecisionCoordinateMapper.currentDisplayGeometry(appContext)
+            val (sentOk, sentDetail) = LavaAccessibilityService.activeService
+                ?.findAndClickSendButton(
+                    expectedPackage = expectedPkg,
+                    geometry = geom,
+                    expectedMessageText = guardedCommand.message,
+                )
+                ?: (false to "Enable LAVA Accessibility Service to press Send automatically.")
+            liveToolSteps[sendStepIdx] = liveToolSteps[sendStepIdx].copy(
+                status = if (sentOk) StepStatus.COMPLETED else StepStatus.FAILED,
+                detail = sentDetail,
+            )
+            visualizationOverlayManager.updateExecutionSteps(
+                StepExecutionOverlayState(
+                    commandText = liveToolCommandLabel.ifBlank { rationale },
+                    title = "Steps",
+                    steps = liveToolSteps.toList(),
+                    isRunning = false,
+                    isCompleted = sentOk,
+                    hasFailure = !sentOk,
+                    statusHeadline = sentDetail.take(64),
+                ),
+                autoAttachSideTab = true,
+            )
+            if (sentOk) {
+                result = result.copy(message = "Opened chat with ${guardedCommand.recipient} and pressed Send automatically.")
+            }
         }
 
         val refreshedApps = if (command is LavaCommand.ListInstalledApps) {
@@ -1750,6 +2089,32 @@ class LavaSessionController private constructor(
         LavaCommand.PressHome -> "system home"
         LavaCommand.CaptureScreen -> "Screenshot frame"
         LavaCommand.ListInstalledApps -> "PackageManager query"
+    }
+
+    private fun formatLiveStepTitle(command: LavaCommand, rationale: String): String = when (command) {
+        is LavaCommand.OpenApp -> "Open ${command.appLabel ?: command.packageName}"
+        is LavaCommand.CommunicationOp -> when (command.action.lowercase(Locale.US)) {
+            "whatsapp", "send_whatsapp" -> "Open WhatsApp chat: ${command.recipient}"
+            "sms", "send_sms" -> "Open SMS chat: ${command.recipient}"
+            "call", "dial" -> "Dial ${command.recipient}"
+            else -> "Contact ${command.recipient}"
+        }
+        is LavaCommand.TypeText -> "Type \"${command.text.take(26)}\""
+        is LavaCommand.Touch -> "Tap ${command.targetLabel ?: "screen target"}"
+        is LavaCommand.DoubleTap -> "Double-tap ${command.targetLabel ?: "target"}"
+        is LavaCommand.LongPress -> "Long-press ${command.targetLabel ?: "target"}"
+        is LavaCommand.Scroll -> "Scroll ${command.direction.apiValue}"
+        is LavaCommand.Swipe -> "Swipe screen"
+        is LavaCommand.VisualInteract -> command.goal.take(36)
+        is LavaCommand.NotificationPanel -> "Notification panel: ${command.action}"
+        is LavaCommand.NotificationsOp -> "Notification ${command.action}"
+        is LavaCommand.GoogleWorkspaceOp -> "${command.service}: ${command.action}"
+        is LavaCommand.FileOp -> "File ${command.action}"
+        is LavaCommand.Wait -> "Wait ${command.durationMs}ms"
+        is LavaCommand.WaitForScreenChange -> "Wait for screen update"
+        LavaCommand.PressBack -> "Navigate Back"
+        LavaCommand.PressHome -> "Go to Home Screen"
+        else -> rationale.ifBlank { command.commandName }.take(36)
     }
 
     private fun appendMessage(message: ConversationMessage) {

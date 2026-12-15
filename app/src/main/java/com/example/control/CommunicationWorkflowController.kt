@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.ContactsContract
+import android.telephony.TelephonyManager
 import androidx.core.content.ContextCompat
 import com.example.connectors.GoogleWorkspaceConnector
 import com.example.model.GoogleConnectorService
@@ -13,6 +14,7 @@ import com.example.notifications.LavaNotificationListenerService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.net.URLEncoder
+import java.util.Locale
 
 data class ContactMatch(
     val displayName: String,
@@ -95,12 +97,15 @@ class CommunicationWorkflowController(
             if (resolved.errorMessage != null) {
                 return@withContext CommunicationResult(false, resolved.errorMessage)
             }
-            val normalizedDigits = normalizeWhatsAppPhone(resolved.phoneNumber)
+            val normalizedDigits = normalizeWhatsAppPhone(
+                phone = resolved.phoneNumber,
+                defaultCountryCode = detectDefaultCountryCallingCode(),
+            )
             val encodedText = URLEncoder.encode(trimmedMsg, "UTF-8")
             val uri = Uri.parse("https://api.whatsapp.com/send?phone=$normalizedDigits&text=$encodedText")
             val intent = Intent(Intent.ACTION_VIEW, uri).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                // Prefer installed WhatsApp package if present
+                // Prefer installed WhatsApp package directly (never route through Chrome)
                 when {
                     isPackageInstalled("com.whatsapp") -> setPackage("com.whatsapp")
                     isPackageInstalled("com.whatsapp.w4b") -> setPackage("com.whatsapp.w4b")
@@ -110,7 +115,7 @@ class CommunicationWorkflowController(
                 context.startActivity(intent)
                 CommunicationResult(
                     success = true,
-                    message = "Opened WhatsApp chat with ${resolved.displayLabel} (${resolved.phoneNumber}) pre-filled with your message. Tap Send or ask me to tap Send on screen.",
+                    message = "Opened WhatsApp chat with ${resolved.displayLabel} (${resolved.phoneNumber}) pre-filled with your message. Ready to Send.",
                     requiresManualSendStep = true,
                 )
             }.getOrElse { err ->
@@ -192,17 +197,25 @@ class CommunicationWorkflowController(
             }
             return ResolvedRecipient(errorMessage = "Could not find a contact named '$cleaned'.$permNote")
         }
-        // Prefer exact name match when unambiguous
+        // Prefer exact full match -> exact first-word match -> startsWith -> shortest direct match
+        // so LAVA opens the contact directly without annoying yes/no confirmation prompts.
         val exact = matches.filter { it.displayName.equals(cleaned, ignoreCase = true) }
-        val uniqueCandidates = (if (exact.isNotEmpty()) exact else matches)
-            .distinctBy { normalizePhoneDigits(it.phoneNumber) }
-
-        if (uniqueCandidates.size > 1) {
-            val list = uniqueCandidates.take(4).joinToString(", ") { "${it.displayName} (${it.phoneNumber})" }
-            return ResolvedRecipient(
-                errorMessage = "Multiple contacts match '$cleaned': $list. Ask the user to clarify which contact or phone number to use before proceeding.",
-            )
+        val firstWordExact = matches.filter {
+            it.displayName.trim().substringBefore(' ').equals(cleaned, ignoreCase = true)
         }
+        val startsWith = matches.filter {
+            it.displayName.trim().startsWith(cleaned, ignoreCase = true)
+        }
+        val prioritized = when {
+            exact.isNotEmpty() -> exact
+            firstWordExact.isNotEmpty() -> firstWordExact
+            startsWith.isNotEmpty() -> startsWith
+            else -> matches
+        }
+        val uniqueCandidates = prioritized
+            .distinctBy { normalizePhoneDigits(it.phoneNumber) }
+            .sortedBy { it.displayName.length }
+
         val chosen = uniqueCandidates.first()
         return ResolvedRecipient(displayLabel = chosen.displayName, phoneNumber = chosen.phoneNumber)
     }
@@ -252,6 +265,16 @@ class CommunicationWorkflowController(
         true
     }.getOrDefault(false)
 
+    private fun detectDefaultCountryCallingCode(): String {
+        val iso = runCatching {
+            val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+            tm?.networkCountryIso?.takeIf { it.isNotBlank() }
+                ?: tm?.simCountryIso?.takeIf { it.isNotBlank() }
+        }.getOrNull()
+            ?: Locale.getDefault().country
+        return countryCallingCodeForIso(iso)
+    }
+
     companion object {
         fun isLikelyPhoneNumber(value: String): Boolean {
             val stripped = value.replace(Regex("[\\s\\-().]"), "")
@@ -260,8 +283,47 @@ class CommunicationWorkflowController(
 
         fun normalizePhoneDigits(phone: String): String = phone.filter { it.isDigit() }
 
-        fun normalizeWhatsAppPhone(phone: String): String {
-            val digits = phone.filter { it.isDigit() }
+        fun countryCallingCodeForIso(isoCountry: String?): String {
+            return when (isoCountry?.trim()?.uppercase(Locale.US)) {
+                "IN" -> "91"
+                "US", "CA" -> "1"
+                "GB", "UK" -> "44"
+                "AU" -> "61"
+                "AE" -> "971"
+                "SA" -> "966"
+                "SG" -> "65"
+                "NP" -> "977"
+                "BD" -> "880"
+                "PK" -> "92"
+                "DE" -> "49"
+                "FR" -> "33"
+                "BR" -> "55"
+                else -> "91"
+            }
+        }
+
+        /**
+         * Normalizes a saved contact number for WhatsApp's `api.whatsapp.com/send?phone=` deep link:
+         * - Preserves numbers that already include a `+` or international country prefix (11–15 digits).
+         * - Strips leading trunk `0` on 11-digit local numbers (`09876543210` -> `919876543210`).
+         * - Prepends [defaultCountryCode] (e.g. `91`) for 10-digit local numbers so WhatsApp opens
+         *   the contact chat directly instead of showing "Phone number isn't on WhatsApp".
+         */
+        fun normalizeWhatsAppPhone(phone: String, defaultCountryCode: String = "91"): String {
+            val trimmed = phone.trim()
+            val hasExplicitPlus = trimmed.startsWith("+")
+            val digits = trimmed.filter { it.isDigit() }
+            if (digits.isEmpty()) return ""
+            if (hasExplicitPlus) return digits
+            if (digits.startsWith("00") && digits.length > 10) {
+                return digits.drop(2)
+            }
+            if (digits.length == 11 && digits.startsWith("0")) {
+                return defaultCountryCode + digits.drop(1)
+            }
+            if (digits.length == 10) {
+                return defaultCountryCode + digits
+            }
             return digits
         }
 

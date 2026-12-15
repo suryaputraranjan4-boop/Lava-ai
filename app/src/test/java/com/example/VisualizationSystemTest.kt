@@ -389,22 +389,21 @@ class VisualizationSystemTest {
         assertTrue(AutonomousTaskGuard.isConfirmCommand("haan kar do"))
         assertTrue(AutonomousTaskGuard.isRejectCommand("cancel"))
 
-        val sendGmail = LavaCommand.GoogleWorkspaceOp(service = "gmail", action = "send", to = "a@b.com", subject = "Hi")
         val listGmail = LavaCommand.GoogleWorkspaceOp(service = "gmail", action = "list")
         val deleteFile = LavaCommand.FileOp(action = "delete", pathOrQuery = "old.txt")
         val readFile = LavaCommand.FileOp(action = "read", pathOrQuery = "notes.txt")
         val waSend = LavaCommand.CommunicationOp(action = "whatsapp", recipient = "Rahul", message = "Hello")
         val replyNotif = LavaCommand.NotificationsOp(action = "reply", appOrQuery = "WhatsApp", replyText = "On my way")
 
-        assertNotNull(AutonomousTaskGuard.buildConfirmationIfRequired("1", sendGmail))
         assertNull(AutonomousTaskGuard.buildConfirmationIfRequired("2", listGmail))
         assertNotNull(AutonomousTaskGuard.buildConfirmationIfRequired("3", deleteFile))
         assertNull(AutonomousTaskGuard.buildConfirmationIfRequired("4", readFile))
-        assertNotNull(AutonomousTaskGuard.buildConfirmationIfRequired("5", waSend))
-        assertNotNull(AutonomousTaskGuard.buildConfirmationIfRequired("6", replyNotif))
+        // Direct messaging executes step-by-step without repetitive confirmation popups
+        assertNull(AutonomousTaskGuard.buildConfirmationIfRequired("5", waSend))
+        assertNull(AutonomousTaskGuard.buildConfirmationIfRequired("6", replyNotif))
 
-        val confirmedSend = AutonomousTaskGuard.markConfirmed(sendGmail)
-        assertNull(AutonomousTaskGuard.buildConfirmationIfRequired("7", confirmedSend))
+        val confirmedDelete = AutonomousTaskGuard.markConfirmed(deleteFile)
+        assertNull(AutonomousTaskGuard.buildConfirmationIfRequired("7", confirmedDelete))
     }
 
     @Test

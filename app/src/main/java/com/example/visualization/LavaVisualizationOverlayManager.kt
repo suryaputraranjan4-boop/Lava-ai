@@ -14,6 +14,7 @@ import android.view.WindowManager
 import android.view.animation.AccelerateInterpolator
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.PathInterpolator
+import com.example.execution.StepExecutionOverlayState
 import com.example.screen.PrecisionCoordinateMapper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -41,6 +42,7 @@ class LavaVisualizationOverlayManager(
     private val onBeatNarrationChanged: (beat: VisualBeat, plan: VisualExplanationPlan) -> Unit,
     private val onPauseVoiceRequested: () -> Unit,
     private val onOverlayClosed: () -> Unit,
+    private val onStopStepsRequested: () -> Unit = {},
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -58,10 +60,13 @@ class LavaVisualizationOverlayManager(
     private var viewport3DParams: WindowManager.LayoutParams? = null
     private var panelView: LavaFloatingPanelView? = null
     private var panelParams: WindowManager.LayoutParams? = null
+    private var stepsView: LavaExecutionStepsOverlayView? = null
+    private var stepsParams: WindowManager.LayoutParams? = null
 
     private var dockResizeAnimator: ValueAnimator? = null
     private var viewport3DResizeAnimator: ValueAnimator? = null
     private var panelResizeAnimator: ValueAnimator? = null
+    private var stepsResizeAnimator: ValueAnimator? = null
 
     private val enterInterpolator = DecelerateInterpolator(1.8f)
     private val exitInterpolator = AccelerateInterpolator(1.5f)
@@ -70,8 +75,10 @@ class LavaVisualizationOverlayManager(
     private var playbackJob: Job? = null
     private var is3DExpanded = false
     private var isPanelExpanded = false
+    private var isStepsExpanded = false
     private var is3DDismissed = false
     private var isPanelDismissed = false
+    private var latestStepsState: StepExecutionOverlayState = StepExecutionOverlayState()
     private var displayedPanels: List<FloatingPanelSpec> = emptyList()
     private var displayedPanelIdx: Int = 0
     private var isAssistantSpeaking = false
@@ -97,6 +104,7 @@ class LavaVisualizationOverlayManager(
         runOnMain {
             ensureInkCanvasAttached()
             ensureDockAttached(minimized = false)
+            ensureSideStepsAttached(expanded = isStepsExpanded)
             _state.update { current ->
                 val nextPres = if (current.presentation == OverlayPresentationState.HIDDEN ||
                     current.presentation == OverlayPresentationState.MINIMIZED
@@ -109,6 +117,39 @@ class LavaVisualizationOverlayManager(
                 current.copy(presentation = nextPres, errorMessage = null)
             }
             dockView?.setPresentation(_state.value.presentation)
+        }
+        return true
+    }
+
+    /**
+     * Streams live step-by-step execution progress into the side-edge floating popup over other apps.
+     * Shows the compact side popup automatically whenever overlay permission is granted so the user
+     * can tap it at any time to inspect live steps without cluttering Home UI or the drawer.
+     */
+    fun updateExecutionSteps(
+        stepsState: StepExecutionOverlayState,
+        autoAttachSideTab: Boolean = true,
+    ) {
+        latestStepsState = stepsState
+        if (!hasOverlayPermission()) return
+        runOnMain {
+            if (autoAttachSideTab && stepsView == null) {
+                ensureSideStepsAttached(expanded = false)
+            }
+            stepsView?.updateState(stepsState)
+            // If already expanded, smoothly resize height as dynamic steps grow
+            if (isStepsExpanded && stepsView != null && stepsParams != null) {
+                morphSideStepsWindow(expanded = true)
+            }
+        }
+    }
+
+    fun showSideStepsPopup(expanded: Boolean = false): Boolean {
+        if (!hasOverlayPermission()) return false
+        runOnMain {
+            isStepsExpanded = expanded
+            ensureSideStepsAttached(expanded = expanded)
+            stepsView?.updateState(latestStepsState)
         }
         return true
     }
@@ -315,6 +356,7 @@ class LavaVisualizationOverlayManager(
             detach3DViewport(animated = true)
             detachPanelWindow(animated = true)
             detachDock(animated = true)
+            detachStepsOverlay(animated = true)
             _state.value = VisualizationSessionState(presentation = OverlayPresentationState.HIDDEN)
             onOverlayClosed()
         }
@@ -758,6 +800,124 @@ class LavaVisualizationOverlayManager(
         val view = panelView ?: return
         panelView = null
         panelParams = null
+        if (animated && view.isAttachedToWindow) {
+            animateWindowOutAndRemove(view, scaleDown = true)
+        } else {
+            view.animate().cancel()
+            runCatching { windowManager.removeView(view) }
+        }
+    }
+
+    private fun ensureSideStepsAttached(expanded: Boolean) {
+        val geom = PrecisionCoordinateMapper.currentDisplayGeometry(appContext)
+        val density = appContext.resources.displayMetrics.density
+        val existing = stepsView
+        if (existing != null && stepsParams != null) {
+            existing.setExpanded(expanded)
+            existing.updateState(latestStepsState)
+            morphSideStepsWindow(expanded)
+            return
+        }
+
+        val view = LavaExecutionStepsOverlayView(
+            context = appContext,
+            onDragWindowBy = { dx, dy -> dragWindow(stepsView, stepsParams, dx, dy) },
+            onToggleExpanded = {
+                isStepsExpanded = !isStepsExpanded
+                stepsView?.setExpanded(isStepsExpanded)
+                morphSideStepsWindow(isStepsExpanded)
+            },
+            onStopRequested = { onStopStepsRequested() },
+            onCloseRequested = {
+                isStepsExpanded = false
+                detachStepsOverlay(animated = true)
+            },
+        )
+        view.setExpanded(expanded)
+        view.updateState(latestStepsState)
+
+        val (targetX, targetY, targetW, targetH) = computeSideStepsBounds(
+            expanded = expanded,
+            geomWidthPx = geom.widthPx,
+            geomHeightPx = geom.heightPx,
+            density = density,
+            currentY = (geom.heightPx * 0.34f).toInt(),
+        )
+        val params = createInteractiveWindowParams(
+            x = targetX,
+            y = targetY,
+            width = targetW,
+            height = targetH,
+        )
+        try {
+            windowManager.addView(view, params)
+            stepsView = view
+            stepsParams = params
+            animateWindowIn(view)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed attaching LavaExecutionStepsOverlayView", e)
+        }
+    }
+
+    private fun morphSideStepsWindow(expanded: Boolean) {
+        val view = stepsView ?: return
+        val params = stepsParams ?: return
+        val geom = PrecisionCoordinateMapper.currentDisplayGeometry(appContext)
+        val density = appContext.resources.displayMetrics.density
+        val (targetX, targetY, targetW, targetH) = computeSideStepsBounds(
+            expanded = expanded,
+            geomWidthPx = geom.widthPx,
+            geomHeightPx = geom.heightPx,
+            density = density,
+            currentY = params.y,
+        )
+        stepsResizeAnimator?.cancel()
+        stepsResizeAnimator = animateWindowBounds(
+            view = view,
+            params = params,
+            targetX = targetX,
+            targetY = targetY,
+            targetW = targetW,
+            targetH = targetH,
+        )
+    }
+
+    private fun computeSideStepsBounds(
+        expanded: Boolean,
+        geomWidthPx: Int,
+        geomHeightPx: Int,
+        density: Float,
+        currentY: Int,
+    ): QuadBounds {
+        val topSafe = (88f * density).toInt()
+        val bottomSafe = (24f * density).toInt()
+        return if (!expanded) {
+            val w = (48f * density).toInt()
+            val h = (68f * density).toInt()
+            val x = (geomWidthPx - w).coerceAtLeast(0)
+            val y = currentY.coerceIn(topSafe, (geomHeightPx - h - bottomSafe).coerceAtLeast(topSafe))
+            QuadBounds(x, y, w, h)
+        } else {
+            val w = (284f * density).toInt().coerceAtMost((geomWidthPx - (20f * density).toInt()).coerceAtLeast((200f * density).toInt()))
+            val h = LavaExecutionStepsOverlayView.computeExpandedHeightPx(
+                stepCount = latestStepsState.steps.size,
+                density = density,
+                screenHeightPx = geomHeightPx,
+            )
+            val x = (geomWidthPx - w - (10f * density).toInt()).coerceAtLeast((10f * density).toInt())
+            val y = currentY.coerceIn(topSafe, (geomHeightPx - h - bottomSafe).coerceAtLeast(topSafe))
+            QuadBounds(x, y, w, h)
+        }
+    }
+
+    private data class QuadBounds(val x: Int, val y: Int, val w: Int, val h: Int)
+
+    private fun detachStepsOverlay(animated: Boolean = false) {
+        stepsResizeAnimator?.cancel()
+        stepsResizeAnimator = null
+        val view = stepsView ?: return
+        stepsView = null
+        stepsParams = null
         if (animated && view.isAttachedToWindow) {
             animateWindowOutAndRemove(view, scaleDown = true)
         } else {
