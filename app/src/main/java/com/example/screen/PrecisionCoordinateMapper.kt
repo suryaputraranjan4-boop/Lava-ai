@@ -13,6 +13,25 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
+data class DisplayGeometry(
+    val widthPx: Int,
+    val heightPx: Int,
+    val densityDpi: Int = 420,
+    val rotationDegrees: Int = 0,
+    val densityScale: Float = densityDpi / 160f,
+    val statusBarInsetTop: Int = 0,
+    val navBarInsetBottom: Int = 0,
+    val navBarInsetLeft: Int = 0,
+    val navBarInsetRight: Int = 0,
+)
+
+data class ScaledPoint(
+    val pixelX: Int,
+    val pixelY: Int,
+    val normX: Float,
+    val normY: Float,
+)
+
 /**
  * Kavya-format normalized coordinates in [0.0..1.0]:
  * - Top-left: (0.0, 0.0)

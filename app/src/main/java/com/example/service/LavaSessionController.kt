@@ -240,6 +240,12 @@ class LavaSessionController private constructor(
     private var activeVisualizationJob: Job? = null
     @Volatile
     private var suppressVoiceForwardForToolPlan: Boolean = false
+    @Volatile
+    private var pendingVoiceSelection: String? = null
+    @Volatile
+    private var isApplyingLiveVoiceSwitch: Boolean = false
+    private var voicePersistJob: Job? = null
+    private var liveVoiceApplyJob: Job? = null
     private val visualExplanationEngine = LavaVisualExplanationEngine()
     private val visualizationOverlayManager: LavaVisualizationOverlayManager by lazy {
         LavaVisualizationOverlayManager(
@@ -1106,11 +1112,43 @@ class LavaSessionController private constructor(
 
     fun setSelectedVoiceName(voiceName: String) {
         val cleaned = voiceName.trim().ifEmpty { "Aoede" }
+        val previousVoice = _uiState.value.preferences.selectedVoiceName
+        pendingVoiceSelection = cleaned
         aiEngine.updateSelectedVoice(cleaned)
         _uiState.update { state ->
             state.copy(preferences = state.preferences.copy(selectedVoiceName = cleaned))
         }
-        scope.launch(Dispatchers.IO) { preferencesRepo.setSelectedVoiceName(cleaned) }
+        voicePersistJob?.cancel()
+        voicePersistJob = scope.launch(Dispatchers.IO) {
+            preferencesRepo.setSelectedVoiceName(cleaned)
+            if (pendingVoiceSelection == cleaned) {
+                pendingVoiceSelection = null
+            }
+        }
+        // If a Gemini Live voice session is currently active, seamlessly refresh the WebSocket
+        // config after a short debounce so the newly chosen voice applies right away without
+        // touching VoiceAudioPipeline or restarting the foreground service.
+        if (_uiState.value.isSessionActive && !previousVoice.equals(cleaned, ignoreCase = true)) {
+            liveVoiceApplyJob?.cancel()
+            liveVoiceApplyJob = scope.launch {
+                kotlinx.coroutines.delay(350L)
+                if (!_uiState.value.isSessionActive) return@launch
+                isApplyingLiveVoiceSwitch = true
+                try {
+                    audioPipeline.interruptPlaybackImmediately()
+                    aiEngine.disconnect()
+                    val snapshot = _uiState.value
+                    aiEngine.connect(
+                        languageMode = snapshot.preferences.languageMode,
+                        bargeInSensitivity = snapshot.preferences.bargeInSensitivity,
+                        screenMetadata = snapshot.latestScreenMeta,
+                        installedApps = snapshot.installedApps,
+                    )
+                } finally {
+                    isApplyingLiveVoiceSwitch = false
+                }
+            }
+        }
     }
 
     fun setConversationStyle(style: ConversationStyleMode) {
@@ -1138,7 +1176,13 @@ class LavaSessionController private constructor(
                     Log.e(TAG, "Failed reading preferences from DataStore; using defaults", e)
                     _uiState.update { it.copy(isPreferencesLoaded = true) }
                 }
-                .collect { prefs ->
+                .collect { rawPrefs ->
+                    val pinnedVoice = pendingVoiceSelection
+                    val prefs = if (!pinnedVoice.isNullOrBlank() && rawPrefs.selectedVoiceName != pinnedVoice) {
+                        rawPrefs.copy(selectedVoiceName = pinnedVoice)
+                    } else {
+                        rawPrefs
+                    }
                     aiEngine.updateUserApiKey(prefs.customGeminiApiKey)
                     aiEngine.updateSelectedVoice(prefs.selectedVoiceName)
                     aiEngine.updateConversationStyle(prefs.conversationStyle)
@@ -1313,6 +1357,9 @@ class LavaSessionController private constructor(
                     }
 
                     LavaAiEvent.Disconnected -> {
+                        if (isApplyingLiveVoiceSwitch) {
+                            return@collect
+                        }
                         clearPendingToolQueue(cancelCurrent = true)
                         rejectPendingConfirmation()
                         finalizeActiveTranscripts()

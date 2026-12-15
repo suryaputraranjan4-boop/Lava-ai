@@ -13,9 +13,11 @@ import android.provider.Settings
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import com.example.data.LavaMemoryHelper
 import com.example.data.LearnedUiSelector
 import com.example.model.ScrollDirection
 import com.example.screen.DisplayGeometry
+import com.example.screen.PixelBounds
 import com.example.screen.PrecisionCoordinateMapper
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -106,6 +108,42 @@ data class UiSelectionDecision(
     val ambiguousSummary: String? = null,
     val usedLearnedSelectorId: String? = null,
     val staleSelectorIds: List<String> = emptyList(),
+)
+
+enum class AccessibilityLookupStatus {
+    UNIQUE_VERIFIED,
+    AMBIGUOUS,
+    NOT_FOUND,
+}
+
+data class DirectAccessibilityMatch(
+    val status: AccessibilityLookupStatus,
+    val element: UiElementSnapshot? = null,
+    val matchedIndex: Int? = null,
+    val matchedSelectorId: String? = null,
+    val score: Int = 0,
+    val reason: String = "",
+    val staleSelectorIds: List<String> = emptyList(),
+)
+
+data class ResolvedAccessibilityNodeResult(
+    val status: AccessibilityLookupStatus,
+    val pixelX: Int = -1,
+    val pixelY: Int = -1,
+    val bounds: PixelBounds? = null,
+    val matchedNodeLabel: String? = null,
+    val viewIdResourceName: String? = null,
+    val className: String? = null,
+    val packageName: String? = null,
+    val hintText: String? = null,
+    val isSearchControl: Boolean = false,
+    val canPerformNativeClick: Boolean = false,
+    val canPerformNativeLongClick: Boolean = false,
+    val matchedNode: AccessibilityNodeInfo? = null,
+    val matchedSelectorId: String? = null,
+    val staleSelectorIds: List<String> = emptyList(),
+    val score: Int = 0,
+    val reason: String = "",
 )
 
 data class ScreenUiSnapshot(
@@ -219,6 +257,187 @@ object AccessibilityUiMatcher {
                     cand.contains(px, py)
             }
             .minByOrNull { it.area }
+    }
+
+    /**
+     * Level 1 — Direct Android Accessibility lookup without any screenshot or Gemini call.
+     * Matches text, contentDescription, hintText, resourceId, className, clickable/enabled state,
+     * and non-giant visible bounds within the active foreground package.
+     * Strictly returns [AccessibilityLookupStatus.AMBIGUOUS] if multiple non-overlapping controls tie.
+     */
+    fun findDirectTargetByQuery(
+        targetQuery: String,
+        widthPx: Int,
+        heightPx: Int,
+        activePackage: String?,
+        candidates: List<UiElementSnapshot>,
+    ): DirectAccessibilityMatch {
+        val normalizedQuery = targetQuery.trim().lowercase(Locale.US)
+        if (normalizedQuery.isEmpty() || candidates.isEmpty()) {
+            return DirectAccessibilityMatch(
+                status = AccessibilityLookupStatus.NOT_FOUND,
+                reason = "Empty target query or no visible Accessibility nodes.",
+            )
+        }
+
+        val validCandidates = candidates.filter {
+            it.isEnabled && it.width > 0 && it.height > 0 && !it.isGiantContainer(widthPx, heightPx)
+        }
+        val scopedCandidates = if (!activePackage.isNullOrBlank()) {
+            val sameApp = validCandidates.filter { it.packageName == activePackage }
+            if (sameApp.isNotEmpty()) sameApp else validCandidates
+        } else {
+            validCandidates
+        }
+        if (scopedCandidates.isEmpty()) {
+            return DirectAccessibilityMatch(
+                status = AccessibilityLookupStatus.NOT_FOUND,
+                reason = "No enabled non-container Accessibility nodes in foreground app.",
+            )
+        }
+
+        val isSearchIntent = isSearchTargetQuery(normalizedQuery)
+        val scored = scopedCandidates.mapNotNull { cand ->
+            val score = scoreKavyaCandidate(cand, normalizedQuery, isSearchIntent, widthPx, heightPx)
+            if (score < 85) return@mapNotNull null
+            cand to score
+        }.sortedWith(
+            compareByDescending<Pair<UiElementSnapshot, Int>> { it.second }
+                .thenBy { it.first.area }
+        )
+
+        if (scored.isEmpty()) {
+            return DirectAccessibilityMatch(
+                status = AccessibilityLookupStatus.NOT_FOUND,
+                reason = "No high-confidence Accessibility match for \"$targetQuery\".",
+            )
+        }
+
+        val best = scored.first()
+        val distinctSecond = scored.drop(1).firstOrNull { (other, _) ->
+            !boundsOverlapSignificantly(best.first, other)
+        }
+        if (distinctSecond != null && (best.second - distinctSecond.second) <= 15) {
+            val labels = listOfNotNull(best.first.displayLabel, distinctSecond.first.displayLabel)
+                .distinct()
+                .joinToString(", ") { "\"$it\"" }
+            return DirectAccessibilityMatch(
+                status = AccessibilityLookupStatus.AMBIGUOUS,
+                score = best.second,
+                reason = "Ambiguous Accessibility controls for \"$targetQuery\" ($labels); refused to tap blindly.",
+            )
+        }
+
+        return DirectAccessibilityMatch(
+            status = AccessibilityLookupStatus.UNIQUE_VERIFIED,
+            element = best.first,
+            matchedIndex = best.first.index,
+            score = best.second,
+            reason = "Unique Accessibility target verified (score=${best.second}, label=${best.first.displayLabel ?: best.first.viewIdResourceName ?: "control"}).",
+        )
+    }
+
+    /**
+     * Level 2 — Revalidates ranked Persistent UI Memory selectors against the live Accessibility tree.
+     * NEVER trusts saved coordinates blindly: the selector must uniquely match a currently visible,
+     * enabled, non-giant UI node in the same foreground app, and always returns the live node's bounds.
+     */
+    fun revalidateLearnedSelectors(
+        learnedSelectors: List<LearnedUiSelector>,
+        targetQuery: String,
+        screenContext: String?,
+        widthPx: Int,
+        heightPx: Int,
+        activePackage: String?,
+        candidates: List<UiElementSnapshot>,
+    ): DirectAccessibilityMatch {
+        if (activePackage.isNullOrBlank() || learnedSelectors.isEmpty()) {
+            return DirectAccessibilityMatch(
+                status = AccessibilityLookupStatus.NOT_FOUND,
+                reason = "No learned UI selectors for active package.",
+            )
+        }
+        val isSearchIntent = isSearchTargetQuery(targetQuery)
+        val ranked = LavaMemoryHelper.rankLearnedSelectors(
+            selectors = learnedSelectors,
+            appPackage = activePackage,
+            targetQuery = targetQuery,
+            screenContext = screenContext,
+            isSearchIntent = isSearchIntent,
+            includeStale = false,
+        )
+        if (ranked.isEmpty()) {
+            return DirectAccessibilityMatch(
+                status = AccessibilityLookupStatus.NOT_FOUND,
+                reason = "No relevant non-stale learned selector for \"$targetQuery\" in $activePackage.",
+            )
+        }
+
+        val validCandidates = candidates.filter {
+            it.isEnabled && it.width > 0 && it.height > 0 &&
+                !it.isGiantContainer(widthPx, heightPx) &&
+                (it.packageName == null || it.packageName == activePackage)
+        }
+        val staleIds = ArrayList<String>()
+
+        for (sel in ranked) {
+            val hasStructuralKey = !sel.viewIdResourceName.isNullOrBlank() ||
+                !sel.label.isNullOrBlank() ||
+                !sel.hintText.isNullOrBlank() ||
+                sel.isSearchControl
+            if (!hasStructuralKey) continue
+
+            val liveMatches = validCandidates.filter { cand -> matchesLearnedSelector(cand, sel) }
+            when {
+                liveMatches.size == 1 -> {
+                    val live = liveMatches.first()
+                    return DirectAccessibilityMatch(
+                        status = AccessibilityLookupStatus.UNIQUE_VERIFIED,
+                        element = live,
+                        matchedIndex = live.index,
+                        matchedSelectorId = sel.id,
+                        score = 110,
+                        reason = "Revalidated learned UI selector \"${sel.targetQuery}\" on live Accessibility hierarchy.",
+                        staleSelectorIds = staleIds,
+                    )
+                }
+                liveMatches.size > 1 -> {
+                    val distinct = ArrayList<UiElementSnapshot>()
+                    for (cand in liveMatches) {
+                        if (distinct.none { boundsOverlapSignificantly(it, cand) }) {
+                            distinct.add(cand)
+                        }
+                    }
+                    if (distinct.size == 1) {
+                        val live = distinct.first()
+                        return DirectAccessibilityMatch(
+                            status = AccessibilityLookupStatus.UNIQUE_VERIFIED,
+                            element = live,
+                            matchedIndex = live.index,
+                            matchedSelectorId = sel.id,
+                            score = 105,
+                            reason = "Revalidated learned UI selector \"${sel.targetQuery}\" (collapsed overlapping wrapper).",
+                            staleSelectorIds = staleIds,
+                        )
+                    }
+                    return DirectAccessibilityMatch(
+                        status = AccessibilityLookupStatus.AMBIGUOUS,
+                        matchedSelectorId = sel.id,
+                        reason = "Learned UI selector \"${sel.targetQuery}\" matched ${distinct.size} distinct live controls; refused to tap blindly.",
+                        staleSelectorIds = staleIds,
+                    )
+                }
+                else -> {
+                    staleIds.add(sel.id)
+                }
+            }
+        }
+
+        return DirectAccessibilityMatch(
+            status = AccessibilityLookupStatus.NOT_FOUND,
+            reason = "Learned UI selector(s) failed live Accessibility revalidation (${staleIds.size} stale).",
+            staleSelectorIds = staleIds,
+        )
     }
 
     /**
@@ -848,6 +1067,126 @@ class LavaAccessibilityService : AccessibilityService() {
             ambiguousSummary = decision.ambiguousSummary,
             usedLearnedSelectorId = decision.usedLearnedSelectorId,
             staleSelectorIds = decision.staleSelectorIds,
+        )
+    }
+
+    /**
+     * Level 1 — Direct live Accessibility target resolution without capturing a screenshot or calling Gemini.
+     */
+    fun findDirectTargetNode(
+        targetQuery: String,
+        geometry: DisplayGeometry = PrecisionCoordinateMapper.currentDisplayGeometry(this),
+    ): ResolvedAccessibilityNodeResult {
+        val (activePkg, liveNodes, snapshots) = collectLiveInteractiveSnapshots(geometry)
+        if (snapshots.isEmpty()) {
+            return ResolvedAccessibilityNodeResult(
+                status = AccessibilityLookupStatus.NOT_FOUND,
+                packageName = activePkg,
+                reason = "No interactive Accessibility nodes visible on screen.",
+            )
+        }
+        val match = AccessibilityUiMatcher.findDirectTargetByQuery(
+            targetQuery = targetQuery,
+            widthPx = geometry.widthPx,
+            heightPx = geometry.heightPx,
+            activePackage = activePkg,
+            candidates = snapshots,
+        )
+        return toResolvedNodeResult(match, activePkg, liveNodes, snapshots, geometry)
+    }
+
+    /**
+     * Level 2 — Live revalidation of learned persistent UI memory selectors against current Accessibility hierarchy.
+     */
+    fun revalidateLearnedSelectorsLive(
+        targetQuery: String,
+        screenContext: String?,
+        learnedSelectors: List<LearnedUiSelector>,
+        geometry: DisplayGeometry = PrecisionCoordinateMapper.currentDisplayGeometry(this),
+    ): ResolvedAccessibilityNodeResult {
+        val (activePkg, liveNodes, snapshots) = collectLiveInteractiveSnapshots(geometry)
+        if (snapshots.isEmpty()) {
+            return ResolvedAccessibilityNodeResult(
+                status = AccessibilityLookupStatus.NOT_FOUND,
+                packageName = activePkg,
+                reason = "Accessibility hierarchy unavailable to revalidate learned UI memory.",
+            )
+        }
+        val match = AccessibilityUiMatcher.revalidateLearnedSelectors(
+            learnedSelectors = learnedSelectors,
+            targetQuery = targetQuery,
+            screenContext = screenContext,
+            widthPx = geometry.widthPx,
+            heightPx = geometry.heightPx,
+            activePackage = activePkg,
+            candidates = snapshots,
+        )
+        return toResolvedNodeResult(match, activePkg, liveNodes, snapshots, geometry)
+    }
+
+    private fun collectLiveInteractiveSnapshots(
+        geometry: DisplayGeometry,
+    ): Triple<String?, List<AccessibilityNodeInfo>, List<UiElementSnapshot>> {
+        val roots = collectActiveRoots()
+        if (roots.isEmpty()) return Triple(null, emptyList(), emptyList())
+        val activePkg = try {
+            rootInActiveWindow?.packageName?.toString()?.takeIf { it.isNotBlank() }
+        } catch (_: Exception) {
+            null
+        } ?: roots.firstOrNull()?.packageName?.toString()?.takeIf { it.isNotBlank() }
+
+        val screenRect = Rect(0, 0, geometry.widthPx, geometry.heightPx)
+        val liveNodes = ArrayList<AccessibilityNodeInfo>(64)
+        val snapshots = ArrayList<UiElementSnapshot>(64)
+        for (root in roots) {
+            collectInteractiveNodes(root, screenRect, liveNodes, snapshots, depth = 0)
+        }
+        return Triple(activePkg, liveNodes, snapshots)
+    }
+
+    private fun toResolvedNodeResult(
+        match: DirectAccessibilityMatch,
+        activePkg: String?,
+        liveNodes: List<AccessibilityNodeInfo>,
+        snapshots: List<UiElementSnapshot>,
+        geometry: DisplayGeometry,
+    ): ResolvedAccessibilityNodeResult {
+        val snap = match.matchedIndex?.let { snapshots.getOrNull(it) } ?: match.element
+        val node = match.matchedIndex?.let { liveNodes.getOrNull(it) }
+        if (match.status != AccessibilityLookupStatus.UNIQUE_VERIFIED || snap == null) {
+            return ResolvedAccessibilityNodeResult(
+                status = match.status,
+                packageName = activePkg,
+                matchedSelectorId = match.matchedSelectorId,
+                staleSelectorIds = match.staleSelectorIds,
+                score = match.score,
+                reason = match.reason,
+            )
+        }
+        val (cx, cy) = PrecisionCoordinateMapper.clampPointToDisplay(
+            snap.centerX,
+            snap.centerY,
+            geometry.widthPx,
+            geometry.heightPx,
+        )
+        return ResolvedAccessibilityNodeResult(
+            status = AccessibilityLookupStatus.UNIQUE_VERIFIED,
+            pixelX = cx,
+            pixelY = cy,
+            bounds = PixelBounds(snap.left, snap.top, snap.right, snap.bottom),
+            matchedNodeLabel = snap.displayLabel,
+            viewIdResourceName = snap.viewIdResourceName,
+            className = snap.className,
+            packageName = snap.packageName ?: activePkg,
+            hintText = snap.hintText,
+            isSearchControl = AccessibilityUiMatcher.isSearchElement(snap),
+            canPerformNativeClick = snap.canNativeClick && node != null,
+            canPerformNativeLongClick = snap.canNativeLongClick && node != null,
+            matchedNode = node,
+            matchedSelectorId = match.matchedSelectorId,
+            staleSelectorIds = match.staleSelectorIds,
+            score = match.score,
+            reason = match.reason,
         )
     }
 

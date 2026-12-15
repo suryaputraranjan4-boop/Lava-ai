@@ -1,6 +1,8 @@
 package com.example.data
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Rect
 import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Entity
@@ -17,8 +19,12 @@ import com.example.model.ConversationRole
 import com.example.model.ScrollDirection
 import kotlinx.coroutines.flow.Flow
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
 import java.util.Locale
 import java.util.UUID
+import kotlin.math.max
+import kotlin.math.roundToInt
 
 /**
  * Single persistent local Room table storing LAVA's durable memory:
@@ -77,6 +83,17 @@ data class LearnedUiSelector(
     val normCenterY: Float,
     val successCount: Int,
     val updatedAt: Long,
+    val normWidth: Float = 0f,
+    val normHeight: Float = 0f,
+    val visualRefFileId: String? = null,
+    val recognitionMethod: String? = null,
+    val lastVerifiedAt: Long = updatedAt,
+    val appVersion: String? = null,
+    val displayWidthPx: Int = 0,
+    val displayHeightPx: Int = 0,
+    val displayRotation: Int = 0,
+    val failureCount: Int = 0,
+    val isStale: Boolean = false,
 )
 
 data class ScrollCalibration(
@@ -194,7 +211,8 @@ abstract class LavaMemoryDatabase : RoomDatabase() {
                     LavaMemoryDatabase::class.java,
                     "lava_memory.db",
                 )
-                    .fallbackToDestructiveMigration(dropAllTables = true)
+                    // Non-destructive Room configuration: never wipe existing chat history,
+                    // user memories, or learned UI records on schema upgrades.
                     .build()
                     .also { instance = it }
             }
@@ -339,15 +357,346 @@ object LavaMemoryHelper {
     fun calibrationStableId(appPackage: String, direction: ScrollDirection): String {
         return "cal_${appPackage.lowercase(Locale.US)}_${direction.name.lowercase(Locale.US)}"
     }
+
+    private val sensitivePackageTokens = listOf(
+        "authenticator", "keepass", "1password", "bitwarden", "lastpass", "dashlane",
+        "paytm", "phonepe", "paisa", "gpay", "paypal", "venmo", "cashapp", "bank",
+        "banking", "wallet", "upi", "cred", "bharatpe", "razorpay", "stripe",
+        "keychain", "vault", "lockscreen",
+    )
+
+    private val sensitiveFieldTokens = listOf(
+        "password", "passcode", "pin", "otp", "cvv", "cvc", "credit card", "debit card",
+        "card number", "account number", "routing number", "secret", "private key",
+        "seed phrase", "recovery phrase", "2fa", "verification code", "mpin", "upi pin",
+    )
+
+    /**
+     * Guards app-private visual reference crop persistence against capturing sensitive
+     * screens or fields (passwords, OTPs, payment apps, authenticators, or secrets).
+     */
+    fun isSensitiveUiContext(
+        appPackage: String?,
+        screenContext: String? = null,
+        targetQuery: String? = null,
+        label: String? = null,
+        hintText: String? = null,
+        className: String? = null,
+    ): Boolean {
+        val pkgLower = appPackage?.trim()?.lowercase(Locale.US).orEmpty()
+        if (pkgLower.isNotEmpty() && sensitivePackageTokens.any { pkgLower.contains(it) }) {
+            return true
+        }
+        val combined = listOfNotNull(screenContext, targetQuery, label, hintText, className)
+            .joinToString(" ")
+            .lowercase(Locale.US)
+        if (combined.isEmpty()) return false
+        if (containsSecret(combined)) return true
+        return sensitiveFieldTokens.any { token ->
+            Regex("""\b${Regex.escape(token)}\b""").containsMatchIn(combined)
+        }
+    }
+
+    /**
+     * Pure-Kotlin backward-compatible serializer for [LearnedUiSelector] metadata JSON.
+     * Preserves all v1 keys while storing extended visual reference, verification,
+     * geometry, and staleness metadata.
+     */
+    fun serializeLearnedSelectorMeta(
+        targetQuery: String,
+        viewIdResourceName: String?,
+        className: String?,
+        label: String?,
+        hintText: String?,
+        isSearchControl: Boolean,
+        normCenterX: Float,
+        normCenterY: Float,
+        successCount: Int,
+        normWidth: Float = 0f,
+        normHeight: Float = 0f,
+        visualRefFileId: String? = null,
+        recognitionMethod: String? = null,
+        lastVerifiedAt: Long = 0L,
+        appVersion: String? = null,
+        displayWidthPx: Int = 0,
+        displayHeightPx: Int = 0,
+        displayRotation: Int = 0,
+        failureCount: Int = 0,
+        isStale: Boolean = false,
+    ): String {
+        val entries = ArrayList<String>(18)
+        fun addStr(key: String, value: String?) {
+            if (!value.isNullOrBlank()) {
+                entries.add("\"${escapeJson(key)}\":\"${escapeJson(value)}\"")
+            }
+        }
+        fun addBool(key: String, value: Boolean) {
+            entries.add("\"${escapeJson(key)}\":$value")
+        }
+        fun addNum(key: String, value: Number) {
+            entries.add("\"${escapeJson(key)}\":$value")
+        }
+
+        addStr("targetQuery", targetQuery.trim())
+        addStr("viewId", viewIdResourceName)
+        addStr("className", className)
+        addStr("label", label)
+        addStr("hintText", hintText)
+        addBool("isSearchControl", isSearchControl)
+        addNum("normCenterX", normCenterX.toDouble())
+        addNum("normCenterY", normCenterY.toDouble())
+        addNum("successCount", successCount)
+        if (normWidth > 0f) addNum("normWidth", normWidth.toDouble())
+        if (normHeight > 0f) addNum("normHeight", normHeight.toDouble())
+        addStr("visualRefFileId", visualRefFileId)
+        addStr("recognitionMethod", recognitionMethod)
+        if (lastVerifiedAt > 0L) addNum("lastVerifiedAt", lastVerifiedAt)
+        addStr("appVersion", appVersion)
+        if (displayWidthPx > 0) addNum("displayWidthPx", displayWidthPx)
+        if (displayHeightPx > 0) addNum("displayHeightPx", displayHeightPx)
+        if (displayRotation != 0) addNum("displayRotation", displayRotation)
+        if (failureCount > 0) addNum("failureCount", failureCount)
+        if (isStale) addBool("isStale", true)
+
+        return "{${entries.joinToString(",")}}"
+    }
+
+    /**
+     * Backward-compatible pure-Kotlin parser for [LavaMemoryRecord] rows of type [LavaMemoryTypes.UI_SELECTOR].
+     * Reads both legacy v1 rows (written without visualRef/staleness/geometry fields) and upgraded rows.
+     */
+    fun parseLearnedSelectorRecord(record: LavaMemoryRecord): LearnedUiSelector? {
+        if (record.memoryType != LavaMemoryTypes.UI_SELECTOR) return null
+        val pkg = record.appPackage?.takeIf { it.isNotBlank() } ?: return null
+        val fields = parseFlatJsonObject(record.metadataJson) ?: return null
+
+        fun str(key: String): String? = (fields[key] as? String)?.trim()?.ifBlank { null }
+        fun bool(key: String, default: Boolean): Boolean = when (val v = fields[key]) {
+            is Boolean -> v
+            is String -> v.equals("true", ignoreCase = true)
+            else -> default
+        }
+        fun float(key: String, default: Float): Float = when (val v = fields[key]) {
+            is Number -> v.toFloat().takeIf { it.isFinite() } ?: default
+            is String -> v.toFloatOrNull()?.takeIf { it.isFinite() } ?: default
+            else -> default
+        }
+        fun int(key: String, default: Int): Int = when (val v = fields[key]) {
+            is Number -> v.toInt()
+            is String -> v.toIntOrNull() ?: default
+            else -> default
+        }
+        fun long(key: String, default: Long): Long = when (val v = fields[key]) {
+            is Number -> v.toLong()
+            is String -> v.toLongOrNull() ?: default
+            else -> default
+        }
+
+        return LearnedUiSelector(
+            id = record.id,
+            appPackage = pkg,
+            screenContext = record.screenContext.orEmpty(),
+            targetQuery = str("targetQuery") ?: record.content,
+            viewIdResourceName = str("viewId"),
+            className = str("className"),
+            label = str("label"),
+            hintText = str("hintText"),
+            isSearchControl = bool("isSearchControl", false),
+            normCenterX = float("normCenterX", 0.5f).coerceIn(0f, 1f),
+            normCenterY = float("normCenterY", 0.5f).coerceIn(0f, 1f),
+            successCount = int("successCount", 1).coerceAtLeast(0),
+            updatedAt = record.updatedAt,
+            normWidth = float("normWidth", 0f).coerceIn(0f, 1f),
+            normHeight = float("normHeight", 0f).coerceIn(0f, 1f),
+            visualRefFileId = str("visualRefFileId"),
+            recognitionMethod = str("recognitionMethod"),
+            lastVerifiedAt = long("lastVerifiedAt", record.updatedAt),
+            appVersion = str("appVersion"),
+            displayWidthPx = int("displayWidthPx", 0).coerceAtLeast(0),
+            displayHeightPx = int("displayHeightPx", 0).coerceAtLeast(0),
+            displayRotation = int("displayRotation", 0),
+            failureCount = int("failureCount", 0).coerceAtLeast(0),
+            isStale = bool("isStale", false),
+        )
+    }
+
+    /**
+     * Ranks learned UI selectors for a live lookup:
+     * 1. Strict foreground [appPackage] isolation (never cross-matches another app).
+     * 2. Excludes stale selectors unless [includeStale] is explicitly true.
+     * 3. Prioritizes exact targetQuery match, matching screenContext, strong selector metadata
+     *    (resourceId / label / visualRefFileId), verified history, and recency.
+     */
+    fun rankLearnedSelectors(
+        selectors: List<LearnedUiSelector>,
+        appPackage: String,
+        targetQuery: String,
+        screenContext: String? = null,
+        isSearchIntent: Boolean = false,
+        includeStale: Boolean = false,
+    ): List<LearnedUiSelector> {
+        val cleanPkg = appPackage.trim()
+        val normQuery = targetQuery.trim().lowercase(Locale.US)
+        val normContext = screenContext?.trim()?.lowercase(Locale.US).orEmpty()
+        if (cleanPkg.isEmpty() || normQuery.isEmpty()) return emptyList()
+
+        return selectors
+            .asSequence()
+            .filter { it.appPackage == cleanPkg }
+            .filter { includeStale || !it.isStale }
+            .mapNotNull { sel ->
+                val selQuery = sel.targetQuery.trim().lowercase(Locale.US)
+                val selLabel = sel.label?.trim()?.lowercase(Locale.US).orEmpty()
+                val selIdShort = sel.viewIdResourceName?.substringAfterLast('/')?.lowercase(Locale.US).orEmpty()
+
+                var relevance = when {
+                    selQuery == normQuery -> 120
+                    selLabel.isNotEmpty() && selLabel == normQuery -> 105
+                    isSearchIntent && sel.isSearchControl -> 95
+                    selIdShort.isNotEmpty() && selIdShort == normQuery -> 90
+                    normQuery.length >= 3 && (selQuery.contains(normQuery) || normQuery.contains(selQuery)) -> 60
+                    normQuery.length >= 3 && selLabel.isNotEmpty() && (selLabel.contains(normQuery) || normQuery.contains(selLabel)) -> 55
+                    else -> 0
+                }
+                if (relevance == 0) return@mapNotNull null
+
+                if (normContext.isNotEmpty() && sel.screenContext.equals(normContext, ignoreCase = true)) {
+                    relevance += 25
+                }
+                if (!sel.viewIdResourceName.isNullOrBlank()) relevance += 15
+                if (!sel.label.isNullOrBlank()) relevance += 10
+                if (!sel.visualRefFileId.isNullOrBlank()) relevance += 12
+                relevance += (sel.successCount.coerceAtMost(10) * 3)
+                relevance -= (sel.failureCount * 20)
+                if (sel.isStale) relevance -= 60
+
+                sel to relevance
+            }
+            .sortedWith(
+                compareByDescending<Pair<LearnedUiSelector, Int>> { it.second }
+                    .thenByDescending { it.first.lastVerifiedAt }
+                    .thenByDescending { it.first.successCount }
+            )
+            .map { it.first }
+            .toList()
+    }
+
+    private fun escapeJson(value: String): String {
+        val sb = StringBuilder(value.length + 8)
+        for (ch in value) {
+            when (ch) {
+                '\\' -> sb.append("\\\\")
+                '"' -> sb.append("\\\"")
+                '\n' -> sb.append("\\n")
+                '\r' -> sb.append("\\r")
+                '\t' -> sb.append("\\t")
+                else -> if (ch.code < 0x20) {
+                    sb.append(String.format(Locale.US, "\\u%04x", ch.code))
+                } else {
+                    sb.append(ch)
+                }
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun parseFlatJsonObject(raw: String): Map<String, Any?>? {
+        val s = raw.trim()
+        if (!s.startsWith("{") || !s.endsWith("}")) return null
+        val out = LinkedHashMap<String, Any?>()
+        var idx = 1
+        val len = s.length
+
+        fun skipWs() {
+            while (idx < len && s[idx].isWhitespace()) idx++
+        }
+
+        fun readString(): String? {
+            if (idx >= len || s[idx] != '"') return null
+            idx++
+            val sb = StringBuilder()
+            while (idx < len) {
+                val c = s[idx++]
+                when {
+                    c == '"' -> return sb.toString()
+                    c == '\\' && idx < len -> {
+                        val esc = s[idx++]
+                        when (esc) {
+                            '"', '\\', '/' -> sb.append(esc)
+                            'b' -> sb.append('\b')
+                            'f' -> sb.append('\u000C')
+                            'n' -> sb.append('\n')
+                            'r' -> sb.append('\r')
+                            't' -> sb.append('\t')
+                            'u' -> if (idx + 4 <= len) {
+                                val hex = s.substring(idx, idx + 4)
+                                hex.toIntOrNull(16)?.let { sb.append(it.toChar()) }
+                                idx += 4
+                            }
+                            else -> sb.append(esc)
+                        }
+                    }
+                    else -> sb.append(c)
+                }
+            }
+            return null
+        }
+
+        while (idx < len) {
+            skipWs()
+            if (idx >= len || s[idx] == '}') break
+            if (s[idx] == ',') {
+                idx++
+                continue
+            }
+            val key = readString() ?: return null
+            skipWs()
+            if (idx >= len || s[idx] != ':') return null
+            idx++
+            skipWs()
+            if (idx >= len) return null
+            val value: Any? = when {
+                s[idx] == '"' -> readString() ?: return null
+                s.startsWith("true", idx) -> {
+                    idx += 4
+                    true
+                }
+                s.startsWith("false", idx) -> {
+                    idx += 5
+                    false
+                }
+                s.startsWith("null", idx) -> {
+                    idx += 4
+                    null
+                }
+                else -> {
+                    val start = idx
+                    while (idx < len && s[idx] != ',' && s[idx] != '}' && !s[idx].isWhitespace()) {
+                        idx++
+                    }
+                    val token = s.substring(start, idx)
+                    if (token.contains('.') || token.contains('e') || token.contains('E')) {
+                        token.toDoubleOrNull() ?: token
+                    } else {
+                        token.toLongOrNull() ?: token.toDoubleOrNull() ?: token
+                    }
+                }
+            }
+            out[key] = value
+        }
+        return out
+    }
 }
 
 /**
  * Local Room-backed persistent memory repository for LAVA.
  * Manages finalized conversation persistence (without streaming duplicates),
- * memory recall/search, learned UI selectors, reusable skills, and scroll calibration.
+ * memory recall/search, learned UI selectors (with app-private visual reference crops),
+ * reusable skills, and scroll calibration.
  */
-class LavaMemoryStore private constructor(
+class LavaMemoryStore internal constructor(
     private val dao: LavaMemoryDao,
+    private val visualRefsDir: File? = null,
 ) {
     fun observeRecentConversation(limit: Int = 50): Flow<List<LavaMemoryRecord>> {
         return dao.observeRecentConversation(limit)
@@ -515,29 +864,59 @@ class LavaMemoryStore private constructor(
         isSearchControl: Boolean,
         normCenterX: Float,
         normCenterY: Float,
+        normWidth: Float = 0f,
+        normHeight: Float = 0f,
+        visualRefFileId: String? = null,
+        recognitionMethod: String? = null,
+        appVersion: String? = null,
+        displayWidthPx: Int = 0,
+        displayHeightPx: Int = 0,
+        displayRotation: Int = 0,
     ) {
         if (appPackage.isBlank() || targetQuery.isBlank()) return
         val id = LavaMemoryHelper.selectorStableId(appPackage, targetQuery)
-        val existing = dao.getById(id)
-        val prevCount = existing?.let {
-            runCatching { JSONObject(it.metadataJson).optInt("successCount", 0) }.getOrDefault(0)
-        } ?: 0
-        val now = System.currentTimeMillis()
-        val meta = JSONObject().apply {
-            put("targetQuery", targetQuery.trim())
-            viewIdResourceName?.let { put("viewId", it) }
-            className?.let { put("className", it) }
-            label?.let { put("label", it) }
-            hintText?.let { put("hintText", it) }
-            put("isSearchControl", isSearchControl)
-            put("normCenterX", normCenterX.toDouble())
-            put("normCenterY", normCenterY.toDouble())
-            put("successCount", prevCount + 1)
+        val existingRecord = dao.getById(id)
+        val existingParsed = existingRecord?.let { LavaMemoryHelper.parseLearnedSelectorRecord(it) }
+        val prevCount = existingParsed?.successCount ?: 0
+        val resolvedVisualRef = visualRefFileId ?: existingParsed?.visualRefFileId
+
+        // Clean up replaced visual reference crop if a fresh one was saved.
+        val oldRef = existingParsed?.visualRefFileId
+        if (!oldRef.isNullOrBlank() && !visualRefFileId.isNullOrBlank() && oldRef != visualRefFileId) {
+            deleteVisualReferenceFile(oldRef)
         }
+
+        val now = System.currentTimeMillis()
+        val metaJson = LavaMemoryHelper.serializeLearnedSelectorMeta(
+            targetQuery = targetQuery.trim(),
+            viewIdResourceName = viewIdResourceName ?: existingParsed?.viewIdResourceName,
+            className = className ?: existingParsed?.className,
+            label = label ?: existingParsed?.label,
+            hintText = hintText ?: existingParsed?.hintText,
+            isSearchControl = isSearchControl,
+            normCenterX = normCenterX.coerceIn(0f, 1f),
+            normCenterY = normCenterY.coerceIn(0f, 1f),
+            successCount = prevCount + 1,
+            normWidth = if (normWidth > 0f) normWidth else (existingParsed?.normWidth ?: 0f),
+            normHeight = if (normHeight > 0f) normHeight else (existingParsed?.normHeight ?: 0f),
+            visualRefFileId = resolvedVisualRef,
+            recognitionMethod = recognitionMethod ?: existingParsed?.recognitionMethod,
+            lastVerifiedAt = now,
+            appVersion = appVersion ?: existingParsed?.appVersion,
+            displayWidthPx = if (displayWidthPx > 0) displayWidthPx else (existingParsed?.displayWidthPx ?: 0),
+            displayHeightPx = if (displayHeightPx > 0) displayHeightPx else (existingParsed?.displayHeightPx ?: 0),
+            displayRotation = if (displayWidthPx > 0) displayRotation else (existingParsed?.displayRotation ?: 0),
+            failureCount = 0,
+            isStale = false,
+        )
         val summary = buildString {
             append(targetQuery.trim())
-            viewIdResourceName?.let { append(" [id=").append(it.substringAfterLast('/')).append(']') }
-            label?.let { append(" \"").append(it.take(40)).append('"') }
+            (viewIdResourceName ?: existingParsed?.viewIdResourceName)?.let {
+                append(" [id=").append(it.substringAfterLast('/')).append(']')
+            }
+            (label ?: existingParsed?.label)?.let {
+                append(" \"").append(it.take(40)).append('"')
+            }
         }
         dao.upsert(
             LavaMemoryRecord(
@@ -548,36 +927,228 @@ class LavaMemoryStore private constructor(
                 content = summary,
                 appPackage = appPackage,
                 screenContext = screenContext,
-                metadataJson = meta.toString(),
-                createdAt = existing?.createdAt ?: now,
+                metadataJson = metaJson,
+                createdAt = existingRecord?.createdAt ?: now,
                 updatedAt = now,
             )
         )
     }
 
-    suspend fun getLearnedSelectorsForApp(appPackage: String, limit: Int = 20): List<LearnedUiSelector> {
+    suspend fun getLearnedSelectorsForApp(
+        appPackage: String,
+        limit: Int = 24,
+        includeStale: Boolean = false,
+    ): List<LearnedUiSelector> {
         if (appPackage.isBlank()) return emptyList()
-        return dao.getSelectorsForApp(appPackage, limit).mapNotNull { record ->
-            val meta = runCatching { JSONObject(record.metadataJson) }.getOrNull() ?: return@mapNotNull null
-            LearnedUiSelector(
-                id = record.id,
-                appPackage = record.appPackage ?: return@mapNotNull null,
-                screenContext = record.screenContext.orEmpty(),
-                targetQuery = meta.optString("targetQuery", record.content),
-                viewIdResourceName = meta.optString("viewId", "").ifBlank { null },
-                className = meta.optString("className", "").ifBlank { null },
-                label = meta.optString("label", "").ifBlank { null },
-                hintText = meta.optString("hintText", "").ifBlank { null },
-                isSearchControl = meta.optBoolean("isSearchControl", false),
-                normCenterX = meta.optDouble("normCenterX", 0.5).toFloat(),
-                normCenterY = meta.optDouble("normCenterY", 0.5).toFloat(),
-                successCount = meta.optInt("successCount", 1),
-                updatedAt = record.updatedAt,
-            )
+        return dao.getSelectorsForApp(appPackage, limit)
+            .mapNotNull { LavaMemoryHelper.parseLearnedSelectorRecord(it) }
+            .filter { includeStale || !it.isStale }
+    }
+
+    suspend fun findRankedSelectorsForTarget(
+        appPackage: String,
+        targetQuery: String,
+        screenContext: String? = null,
+        isSearchIntent: Boolean = false,
+        includeStale: Boolean = false,
+    ): List<LearnedUiSelector> {
+        val all = getLearnedSelectorsForApp(appPackage, limit = 32, includeStale = includeStale)
+        return LavaMemoryHelper.rankLearnedSelectors(
+            selectors = all,
+            appPackage = appPackage,
+            targetQuery = targetQuery,
+            screenContext = screenContext,
+            isSearchIntent = isSearchIntent,
+            includeStale = includeStale,
+        )
+    }
+
+    suspend fun recordSelectorVerificationSuccess(
+        selectorId: String,
+        recognitionMethod: String,
+        normCenterX: Float? = null,
+        normCenterY: Float? = null,
+        normWidth: Float? = null,
+        normHeight: Float? = null,
+        visualRefFileId: String? = null,
+        displayWidthPx: Int = 0,
+        displayHeightPx: Int = 0,
+        displayRotation: Int = 0,
+    ) {
+        val existing = dao.getById(selectorId) ?: return
+        val parsed = LavaMemoryHelper.parseLearnedSelectorRecord(existing) ?: return
+        val now = System.currentTimeMillis()
+        if (!parsed.visualRefFileId.isNullOrBlank() && !visualRefFileId.isNullOrBlank() && parsed.visualRefFileId != visualRefFileId) {
+            deleteVisualReferenceFile(parsed.visualRefFileId)
+        }
+        val updatedJson = LavaMemoryHelper.serializeLearnedSelectorMeta(
+            targetQuery = parsed.targetQuery,
+            viewIdResourceName = parsed.viewIdResourceName,
+            className = parsed.className,
+            label = parsed.label,
+            hintText = parsed.hintText,
+            isSearchControl = parsed.isSearchControl,
+            normCenterX = normCenterX ?: parsed.normCenterX,
+            normCenterY = normCenterY ?: parsed.normCenterY,
+            successCount = parsed.successCount + 1,
+            normWidth = normWidth ?: parsed.normWidth,
+            normHeight = normHeight ?: parsed.normHeight,
+            visualRefFileId = visualRefFileId ?: parsed.visualRefFileId,
+            recognitionMethod = recognitionMethod,
+            lastVerifiedAt = now,
+            appVersion = parsed.appVersion,
+            displayWidthPx = if (displayWidthPx > 0) displayWidthPx else parsed.displayWidthPx,
+            displayHeightPx = if (displayHeightPx > 0) displayHeightPx else parsed.displayHeightPx,
+            displayRotation = if (displayWidthPx > 0) displayRotation else parsed.displayRotation,
+            failureCount = 0,
+            isStale = false,
+        )
+        dao.upsert(existing.copy(metadataJson = updatedJson, updatedAt = now))
+    }
+
+    suspend fun recordSelectorFailureOrMarkStale(
+        selectorId: String,
+        immediateStale: Boolean = false,
+    ) {
+        val existing = dao.getById(selectorId) ?: return
+        val parsed = LavaMemoryHelper.parseLearnedSelectorRecord(existing) ?: return
+        val nextFailures = parsed.failureCount + 1
+        val stale = immediateStale || nextFailures >= 2
+        val now = System.currentTimeMillis()
+        val updatedJson = LavaMemoryHelper.serializeLearnedSelectorMeta(
+            targetQuery = parsed.targetQuery,
+            viewIdResourceName = parsed.viewIdResourceName,
+            className = parsed.className,
+            label = parsed.label,
+            hintText = parsed.hintText,
+            isSearchControl = parsed.isSearchControl,
+            normCenterX = parsed.normCenterX,
+            normCenterY = parsed.normCenterY,
+            successCount = parsed.successCount,
+            normWidth = parsed.normWidth,
+            normHeight = parsed.normHeight,
+            visualRefFileId = parsed.visualRefFileId,
+            recognitionMethod = parsed.recognitionMethod,
+            lastVerifiedAt = parsed.lastVerifiedAt,
+            appVersion = parsed.appVersion,
+            displayWidthPx = parsed.displayWidthPx,
+            displayHeightPx = parsed.displayHeightPx,
+            displayRotation = parsed.displayRotation,
+            failureCount = nextFailures,
+            isStale = stale,
+        )
+        dao.upsert(existing.copy(metadataJson = updatedJson, updatedAt = now))
+    }
+
+    /**
+     * Saves a compact, tightly-cropped UI visual reference PNG in app-private storage
+     * (`filesDir/ui_visual_refs/`) for local OpenCV recognition. Never stores full screenshots
+     * and blocks sensitive contexts (passwords, OTPs, payment/banking apps).
+     */
+    fun saveVisualReferenceCrop(
+        appPackage: String,
+        screenContext: String?,
+        targetQuery: String,
+        label: String?,
+        hintText: String?,
+        className: String?,
+        screenshotBitmap: Bitmap,
+        boundsInBitmap: Rect,
+    ): String? {
+        val dir = visualRefsDir ?: return null
+        if (screenshotBitmap.isRecycled || screenshotBitmap.width < 32 || screenshotBitmap.height < 32) return null
+        if (LavaMemoryHelper.isSensitiveUiContext(appPackage, screenContext, targetQuery, label, hintText, className)) {
+            return null
+        }
+
+        val pad = 4
+        val left = (boundsInBitmap.left - pad).coerceIn(0, screenshotBitmap.width - 1)
+        val top = (boundsInBitmap.top - pad).coerceIn(0, screenshotBitmap.height - 1)
+        val right = (boundsInBitmap.right + pad).coerceIn(left + 1, screenshotBitmap.width)
+        val bottom = (boundsInBitmap.bottom + pad).coerceIn(top + 1, screenshotBitmap.height)
+        val cropW = right - left
+        val cropH = bottom - top
+
+        // Reject tiny noise crops or oversized full-screen regions.
+        if (cropW < 18 || cropH < 18) return null
+        if (cropW > (screenshotBitmap.width * 0.60f).roundToInt() &&
+            cropH > (screenshotBitmap.height * 0.45f).roundToInt()
+        ) {
+            return null
+        }
+
+        return try {
+            if (!dir.exists()) dir.mkdirs()
+            val rawCrop = Bitmap.createBitmap(screenshotBitmap, left, top, cropW, cropH)
+            val finalCrop = try {
+                val maxEdge = max(rawCrop.width, rawCrop.height)
+                if (maxEdge > MAX_VISUAL_REF_EDGE_PX) {
+                    val scale = MAX_VISUAL_REF_EDGE_PX.toFloat() / maxEdge.toFloat()
+                    val scaledW = (rawCrop.width * scale).roundToInt().coerceAtLeast(18)
+                    val scaledH = (rawCrop.height * scale).roundToInt().coerceAtLeast(18)
+                    Bitmap.createScaledBitmap(rawCrop, scaledW, scaledH, true).also {
+                        if (it !== rawCrop) rawCrop.recycle()
+                    }
+                } else {
+                    rawCrop
+                }
+            } catch (e: Exception) {
+                if (!rawCrop.isRecycled) rawCrop.recycle()
+                throw e
+            }
+
+            val fileId = "ref_${UUID.randomUUID().toString().replace("-", "").take(16)}.png"
+            val targetFile = File(dir, fileId)
+            val tmpFile = File(dir, "$fileId.tmp")
+            try {
+                FileOutputStream(tmpFile).use { fos ->
+                    if (!finalCrop.compress(Bitmap.CompressFormat.PNG, 100, fos)) {
+                        tmpFile.delete()
+                        return null
+                    }
+                }
+                if (!tmpFile.renameTo(targetFile)) {
+                    tmpFile.copyTo(targetFile, overwrite = true)
+                    tmpFile.delete()
+                }
+                pruneOldVisualReferenceFiles(dir)
+                fileId
+            } finally {
+                if (!finalCrop.isRecycled) finalCrop.recycle()
+            }
+        } catch (_: Exception) {
+            null
         }
     }
 
+    fun getVisualReferenceFile(visualRefFileId: String?): File? {
+        val dir = visualRefsDir ?: return null
+        val cleanId = visualRefFileId?.trim()?.takeIf {
+            it.isNotEmpty() && !it.contains('/') && !it.contains('\\') && !it.contains("..") && it.endsWith(".png")
+        } ?: return null
+        val file = File(dir, cleanId)
+        return file.takeIf { it.exists() && it.isFile && it.length() > 0L }
+    }
+
+    fun deleteVisualReferenceFile(visualRefFileId: String?) {
+        getVisualReferenceFile(visualRefFileId)?.let { runCatching { it.delete() } }
+    }
+
+    private fun pruneOldVisualReferenceFiles(dir: File) {
+        val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".png") } ?: return
+        if (files.size <= MAX_VISUAL_REF_FILES) return
+        files.sortedBy { it.lastModified() }
+            .take(files.size - MAX_VISUAL_REF_FILES)
+            .forEach { runCatching { it.delete() } }
+    }
+
     suspend fun removeStaleSelector(selectorId: String) {
+        val existing = dao.getById(selectorId)
+        existing?.let { rec ->
+            LavaMemoryHelper.parseLearnedSelectorRecord(rec)?.visualRefFileId?.let { refId ->
+                deleteVisualReferenceFile(refId)
+            }
+        }
         dao.deleteById(selectorId)
     }
 
@@ -668,13 +1239,19 @@ class LavaMemoryStore private constructor(
     }
 
     companion object {
+        private const val MAX_VISUAL_REF_EDGE_PX = 192
+        private const val MAX_VISUAL_REF_FILES = 80
+        private const val VISUAL_REFS_SUBDIR = "ui_visual_refs"
+
         @Volatile
         private var instance: LavaMemoryStore? = null
 
         fun getInstance(context: Context): LavaMemoryStore {
             return instance ?: synchronized(this) {
+                val appCtx = context.applicationContext
                 instance ?: LavaMemoryStore(
-                    LavaMemoryDatabase.getInstance(context.applicationContext).memoryDao()
+                    dao = LavaMemoryDatabase.getInstance(appCtx).memoryDao(),
+                    visualRefsDir = File(appCtx.filesDir, VISUAL_REFS_SUBDIR),
                 ).also { instance = it }
             }
         }

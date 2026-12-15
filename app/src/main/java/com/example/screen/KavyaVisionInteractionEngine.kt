@@ -101,9 +101,15 @@ object KavyaVisionParser {
         currentApp: String,
         hierarchySummary: String,
         learnedHintsSummary: String = "",
+        localFailureContext: String = "",
     ): String {
         val hintsBlock = if (learnedHintsSummary.isNotBlank()) {
             "\nLEARNED UI HINTS (validate against the current live screenshot before using):\n$learnedHintsSummary\n"
+        } else {
+            ""
+        }
+        val failureBlock = if (localFailureContext.isNotBlank()) {
+            "\nLOCAL RECOGNITION CONTEXT (Levels 1-3 did not verify target):\n$localFailureContext\n"
         } else {
             ""
         }
@@ -115,7 +121,7 @@ FOREGROUND APP: "$currentApp"
 
 ACCESSIBILITY HIERARCHY HINTS:
 $hierarchySummary
-$hintsBlock
+$hintsBlock$failureBlock
 CRITICAL INSTRUCTIONS:
 1. Identify the exact UI element needed for the immediate next step. If the requested target is NOT visible on the current screen, set "target_found": false and do NOT guess coordinates.
 2. Provide NORMALIZED coordinates (normalized_x, normalized_y) between 0.0 and 1.0 where (0.0, 0.0) is top-left and (1.0, 1.0) is bottom-right.
@@ -460,6 +466,266 @@ class PerceptualScreenChangeTracker {
 }
 
 /**
+ * Strict 4-level local-first screen target recognition hierarchy:
+ * 1. Android Accessibility
+ * 2. Persistent UI Memory (live revalidated)
+ * 3. Local OpenCV (template + ORB matching on learned visual reference crops)
+ * 4. Existing Gemini Visual Fallback (only after Levels 1-3 fail)
+ */
+enum class RecognitionLevel {
+    LEVEL_1_ACCESSIBILITY,
+    LEVEL_2_UI_MEMORY,
+    LEVEL_3_LOCAL_OPENCV,
+    LEVEL_4_GEMINI_FALLBACK,
+    NONE,
+}
+
+data class LevelTimingDiagnostics(
+    val level1Ms: Long = 0L,
+    val level2Ms: Long = 0L,
+    val level3Ms: Long = 0L,
+    val level4Ms: Long = 0L,
+    val levelsAttempted: List<RecognitionLevel> = emptyList(),
+) {
+    fun formatSummary(resolved: RecognitionLevel): String {
+        return "resolved=$resolved attempted=${levelsAttempted.joinToString(">")} " +
+            "(L1=${level1Ms}ms, L2=${level2Ms}ms, L3=${level3Ms}ms, L4=${level4Ms}ms)"
+    }
+}
+
+data class HierarchicalRecognitionOutcome(
+    val verified: Boolean,
+    val resolvedLevel: RecognitionLevel,
+    val isAmbiguous: Boolean = false,
+    val pixelX: Int = -1,
+    val pixelY: Int = -1,
+    val bounds: PixelBounds? = null,
+    val matchedLabel: String? = null,
+    val viewIdResourceName: String? = null,
+    val className: String? = null,
+    val hintText: String? = null,
+    val isSearchControl: Boolean = false,
+    val canPerformNativeClick: Boolean = false,
+    val matchedSelectorId: String? = null,
+    val staleSelectorIds: List<String> = emptyList(),
+    val confidence: Float = 0f,
+    val reason: String = "",
+    val geminiAction: KavyaVisualAction? = null,
+    val geminiDescription: String = "",
+    val diagnostics: LevelTimingDiagnostics = LevelTimingDiagnostics(),
+)
+
+/**
+ * Short-lived in-memory cache keyed by (foregroundPackage, screenDigest, normalizedTarget).
+ * Automatically invalidates on app package switch, screen digest change, or TTL expiration.
+ */
+class ShortLivedRecognitionCache(
+    private val ttlMs: Long = 2500L,
+    private val maxEntries: Int = 16,
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+) {
+    private data class CacheKey(
+        val appPackage: String,
+        val screenDigest: Int,
+        val targetQuery: String,
+    )
+
+    private data class CacheEntry(
+        val outcome: HierarchicalRecognitionOutcome,
+        val storedAtMs: Long,
+    )
+
+    private val lock = Any()
+    private val map = LinkedHashMap<CacheKey, CacheEntry>(maxEntries + 2, 0.75f, true)
+    private var lastPackage: String? = null
+
+    fun get(appPackage: String, screenDigest: Int, targetQuery: String): HierarchicalRecognitionOutcome? {
+        if (appPackage.isBlank() || screenDigest == 0 || targetQuery.isBlank()) return null
+        val key = CacheKey(appPackage, screenDigest, targetQuery.trim().lowercase(Locale.US))
+        synchronized(lock) {
+            if (lastPackage != null && lastPackage != appPackage) {
+                map.clear()
+                lastPackage = appPackage
+                return null
+            }
+            val entry = map[key] ?: return null
+            if ((clockMs() - entry.storedAtMs) > ttlMs) {
+                map.remove(key)
+                return null
+            }
+            return entry.outcome
+        }
+    }
+
+    fun put(appPackage: String, screenDigest: Int, targetQuery: String, outcome: HierarchicalRecognitionOutcome) {
+        if (!outcome.verified || outcome.isAmbiguous) return
+        if (appPackage.isBlank() || screenDigest == 0 || targetQuery.isBlank()) return
+        val key = CacheKey(appPackage, screenDigest, targetQuery.trim().lowercase(Locale.US))
+        synchronized(lock) {
+            if (lastPackage != null && lastPackage != appPackage) {
+                map.clear()
+            }
+            lastPackage = appPackage
+            map[key] = CacheEntry(outcome, clockMs())
+            while (map.size > maxEntries) {
+                val eldest = map.entries.firstOrNull()?.key ?: break
+                map.remove(eldest)
+            }
+        }
+    }
+
+    fun invalidate() {
+        synchronized(lock) {
+            map.clear()
+            lastPackage = null
+        }
+    }
+}
+
+/**
+ * Pure-Kotlin strict sequential 4-level target recognition coordinator with hard early exit.
+ *
+ * Execution rules:
+ * - Level 1 (Accessibility) runs first. If verified -> STOP immediately (Levels 2-4 skipped).
+ * - Level 2 (UI Memory) runs ONLY if Level 1 failed. If verified -> STOP immediately (Levels 3-4 skipped).
+ * - Level 3 (Local OpenCV) runs ONLY if Levels 1-2 failed. If verified -> STOP immediately (Level 4 skipped).
+ * - Level 4 (Gemini Fallback) runs ONLY after Levels 1-3 all failed, receiving local failure context.
+ * - Any ambiguous outcome stops safely without tapping blindly.
+ */
+object HierarchicalTargetRecognizer {
+    private val nonTargetActionPrefixRegex = Regex(
+        """^(?:scroll|swipe|type|enter text|go back|press back|go home|press home|wait)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val targetLeadVerbRegex = Regex(
+        """^(?:please\s+)?(?:tap|click|press|select|hit|touch|open|focus|toggle|check|choose)\s+(?:on\s+)?(?:the\s+)?""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val targetTrailingFillerRegex = Regex(
+        """\s+(?:button|icon|tab|option|control|field|bar|box|menu|item)$""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /**
+     * Extracts a clean direct UI target query from a user interaction goal, or returns null
+     * when the goal is a non-tap gesture (scroll/swipe/type/back/home) or multi-step sentence
+     * that should proceed directly to visual understanding.
+     */
+    fun extractDirectTargetQuery(goal: String): String? {
+        val clean = goal.trim()
+        if (clean.isEmpty() || nonTargetActionPrefixRegex.containsMatchIn(clean)) return null
+        if (clean.length > 72 || clean.contains(" and then ", ignoreCase = true)) return null
+        val stripped = targetLeadVerbRegex.replace(clean, "").trim().trim('"', '\'', '.', '!')
+        if (stripped.isEmpty()) return null
+        val withoutFiller = targetTrailingFillerRegex.replace(stripped, "").trim()
+        return withoutFiller.ifEmpty { stripped }
+    }
+
+    suspend fun resolve(
+        tryLevel1Accessibility: suspend () -> HierarchicalRecognitionOutcome?,
+        tryLevel2UiMemory: suspend () -> HierarchicalRecognitionOutcome?,
+        tryLevel3LocalOpenCv: suspend () -> HierarchicalRecognitionOutcome?,
+        tryLevel4GeminiFallback: suspend (localFailureContext: String) -> HierarchicalRecognitionOutcome,
+        nowNano: () -> Long = { System.nanoTime() },
+    ): HierarchicalRecognitionOutcome {
+        val attempted = ArrayList<RecognitionLevel>(4)
+        val failureNotes = ArrayList<String>(3)
+        val collectedStaleIds = LinkedHashSet<String>()
+
+        // Level 1: Android Accessibility
+        attempted.add(RecognitionLevel.LEVEL_1_ACCESSIBILITY)
+        val t1Start = nowNano()
+        val l1 = tryLevel1Accessibility()
+        val l1Ms = ((nowNano() - t1Start) / 1_000_000L).coerceAtLeast(0L)
+        if (l1 != null) {
+            collectedStaleIds.addAll(l1.staleSelectorIds)
+            if (l1.verified || l1.isAmbiguous) {
+                return l1.copy(
+                    resolvedLevel = if (l1.verified) RecognitionLevel.LEVEL_1_ACCESSIBILITY else RecognitionLevel.NONE,
+                    staleSelectorIds = collectedStaleIds.toList(),
+                    diagnostics = LevelTimingDiagnostics(
+                        level1Ms = l1Ms,
+                        levelsAttempted = attempted.toList(),
+                    ),
+                )
+            }
+            if (l1.reason.isNotBlank()) failureNotes.add("L1 Accessibility: ${l1.reason}")
+        } else {
+            failureNotes.add("L1 Accessibility: skipped or unavailable")
+        }
+
+        // Level 2: Persistent UI Memory (only after Level 1 failed)
+        attempted.add(RecognitionLevel.LEVEL_2_UI_MEMORY)
+        val t2Start = nowNano()
+        val l2 = tryLevel2UiMemory()
+        val l2Ms = ((nowNano() - t2Start) / 1_000_000L).coerceAtLeast(0L)
+        if (l2 != null) {
+            collectedStaleIds.addAll(l2.staleSelectorIds)
+            if (l2.verified || l2.isAmbiguous) {
+                return l2.copy(
+                    resolvedLevel = if (l2.verified) RecognitionLevel.LEVEL_2_UI_MEMORY else RecognitionLevel.NONE,
+                    staleSelectorIds = collectedStaleIds.toList(),
+                    diagnostics = LevelTimingDiagnostics(
+                        level1Ms = l1Ms,
+                        level2Ms = l2Ms,
+                        levelsAttempted = attempted.toList(),
+                    ),
+                )
+            }
+            if (l2.reason.isNotBlank()) failureNotes.add("L2 UI Memory: ${l2.reason}")
+        } else {
+            failureNotes.add("L2 UI Memory: no matching learned selector")
+        }
+
+        // Level 3: Local OpenCV Recognition (only after Levels 1 & 2 failed)
+        attempted.add(RecognitionLevel.LEVEL_3_LOCAL_OPENCV)
+        val t3Start = nowNano()
+        val l3 = tryLevel3LocalOpenCv()
+        val l3Ms = ((nowNano() - t3Start) / 1_000_000L).coerceAtLeast(0L)
+        if (l3 != null) {
+            collectedStaleIds.addAll(l3.staleSelectorIds)
+            if (l3.verified || l3.isAmbiguous) {
+                return l3.copy(
+                    resolvedLevel = if (l3.verified) RecognitionLevel.LEVEL_3_LOCAL_OPENCV else RecognitionLevel.NONE,
+                    staleSelectorIds = collectedStaleIds.toList(),
+                    diagnostics = LevelTimingDiagnostics(
+                        level1Ms = l1Ms,
+                        level2Ms = l2Ms,
+                        level3Ms = l3Ms,
+                        levelsAttempted = attempted.toList(),
+                    ),
+                )
+            }
+            if (l3.reason.isNotBlank()) failureNotes.add("L3 OpenCV: ${l3.reason}")
+        } else {
+            failureNotes.add("L3 OpenCV: no verified visual reference match")
+        }
+
+        // Level 4: Existing Gemini Visual Fallback (only after Levels 1, 2, and 3 ALL failed)
+        attempted.add(RecognitionLevel.LEVEL_4_GEMINI_FALLBACK)
+        val failureContext = failureNotes.joinToString("; ")
+        val t4Start = nowNano()
+        val l4 = tryLevel4GeminiFallback(failureContext)
+        val l4Ms = ((nowNano() - t4Start) / 1_000_000L).coerceAtLeast(0L)
+        collectedStaleIds.addAll(l4.staleSelectorIds)
+
+        return l4.copy(
+            resolvedLevel = if (l4.verified) RecognitionLevel.LEVEL_4_GEMINI_FALLBACK else RecognitionLevel.NONE,
+            staleSelectorIds = collectedStaleIds.toList(),
+            diagnostics = LevelTimingDiagnostics(
+                level1Ms = l1Ms,
+                level2Ms = l2Ms,
+                level3Ms = l3Ms,
+                level4Ms = l4Ms,
+                levelsAttempted = attempted.toList(),
+            ),
+        )
+    }
+}
+
+/**
  * Kavya-style Live Visual Screen Interaction engine for LAVA.
  *
  * Strictly separate from LAVA's independent Screenshot Q&A capability:
@@ -536,6 +802,7 @@ class KavyaVisionInteractionEngine(
         observation: KavyaObservedScreen,
         userGoal: String,
         learnedHintsSummary: String = "",
+        localFailureContext: String = "",
     ): Pair<KavyaScreenUnderstanding, KavyaVisualAction?> = withContext(Dispatchers.IO) {
         val apiKey = apiKeyProvider()?.trim().orEmpty()
         if (apiKey.isEmpty()) {
@@ -561,6 +828,7 @@ class KavyaVisionInteractionEngine(
             currentApp = observation.foregroundPackage,
             hierarchySummary = observation.hierarchySummary,
             learnedHintsSummary = learnedHintsSummary,
+            localFailureContext = localFailureContext,
         )
 
         val requestPayload = JSONObject().apply {

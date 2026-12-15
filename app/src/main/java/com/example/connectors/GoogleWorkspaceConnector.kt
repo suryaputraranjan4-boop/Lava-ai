@@ -13,9 +13,12 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import com.example.model.GoogleConnectorService
 import com.example.model.GoogleServiceStatus
+import android.accounts.Account
 import com.google.android.gms.auth.GoogleAuthUtil
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.common.api.ApiException
+import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.android.gms.common.api.Scope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -148,9 +151,13 @@ class GoogleWorkspaceConnector(
             )
         }
         val scopes = service.scopes.map { Scope(it) }
-        val request = AuthorizationRequest.builder()
+        val builder = AuthorizationRequest.builder()
             .setRequestedScopes(scopes)
-            .build()
+        val existingEmail = verifiedEmail?.takeIf { it.isNotBlank() }
+        if (existingEmail != null && service != GoogleConnectorService.ACCOUNT) {
+            builder.setAccount(Account(existingEmail, "com.google"))
+        }
+        val request = builder.build()
 
         val authResult = authorizeWithPlayServices(request)
         authResult.fold(
@@ -188,28 +195,47 @@ class GoogleWorkspaceConnector(
         resultCode: Int,
         data: Intent?,
     ): GoogleAuthOutcome = withContext(Dispatchers.IO) {
-        if (resultCode != android.app.Activity.RESULT_OK || data == null) {
+        if (data != null) {
+            val extracted = runCatching {
+                Identity.getAuthorizationClient(context).getAuthorizationResultFromIntent(data)
+            }
+            if (extracted.isSuccess && resultCode == android.app.Activity.RESULT_OK) {
+                val token = extracted.getOrNull()?.accessToken
+                return@withContext if (token.isNullOrBlank()) {
+                    GoogleAuthOutcome.Failed(
+                        service,
+                        "Google consent finished without returning an access token.",
+                    )
+                } else {
+                    completeAuthorizedToken(service, token)
+                }
+            }
+            val err = extracted.exceptionOrNull()
+            if (err is ApiException) {
+                Log.w(TAG, "Google OAuth consent ApiException code=${err.statusCode} for ${service.key}: ${err.message}")
+                return@withContext when (err.statusCode) {
+                    CommonStatusCodes.CANCELED -> GoogleAuthOutcome.Failed(
+                        service,
+                        "Google sign-in or permission consent was cancelled.",
+                    )
+                    CommonStatusCodes.DEVELOPER_ERROR -> GoogleAuthOutcome.Failed(
+                        service,
+                        "Google OAuth rejected this app's Android signing key (DEVELOPER_ERROR / SHA-1 not registered in Google Cloud Console for package ${context.packageName}).",
+                    )
+                    else -> GoogleAuthOutcome.Failed(service, normalizePlayAuthError(err))
+                }
+            }
+        }
+        if (resultCode != android.app.Activity.RESULT_OK) {
             return@withContext GoogleAuthOutcome.Failed(
                 service,
-                "Google sign-in or permission consent was cancelled.",
+                "Google sign-in could not complete. If you picked your account and it closed immediately, ensure your Google account is added as a Test User and this app's Android SHA-1 is registered in Google Cloud OAuth.",
             )
         }
-        return@withContext runCatching {
-            val authResult = Identity.getAuthorizationClient(context)
-                .getAuthorizationResultFromIntent(data)
-            val token = authResult.accessToken
-            if (token.isNullOrBlank()) {
-                GoogleAuthOutcome.Failed(
-                    service,
-                    "Google consent finished without returning an access token.",
-                )
-            } else {
-                completeAuthorizedToken(service, token)
-            }
-        }.getOrElse { err ->
-            Log.w(TAG, "Failed extracting OAuth result for ${service.key}: ${err.message}")
-            GoogleAuthOutcome.Failed(service, normalizePlayAuthError(err))
-        }
+        return@withContext GoogleAuthOutcome.Failed(
+            service,
+            "Google sign-in returned empty consent data. Please try connecting again.",
+        )
     }
 
     private suspend fun completeAuthorizedToken(

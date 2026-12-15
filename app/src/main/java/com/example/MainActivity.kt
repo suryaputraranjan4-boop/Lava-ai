@@ -200,7 +200,7 @@ private fun LavaRootApp(
     var calendarRequestedBefore by rememberSaveable { mutableStateOf(false) }
     var calendarAwaitingApproval by rememberSaveable { mutableStateOf(false) }
     var pendingVisualizationAfterShare by rememberSaveable { mutableStateOf(false) }
-    var pendingOAuthService by remember { mutableStateOf<GoogleConnectorService?>(null) }
+    var pendingOAuthServiceKey by rememberSaveable { mutableStateOf<String?>(null) }
 
     // Automatically refresh ALL real Android permission states on ON_RESUME when returning from Settings
     DisposableEffect(lifecycleOwner) {
@@ -339,8 +339,8 @@ private fun LavaRootApp(
     val googleOAuthConsentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult(),
         onResult = { result ->
-            val service = pendingOAuthService
-            pendingOAuthService = null
+            val service = pendingOAuthServiceKey?.let { GoogleConnectorService.fromKey(it) }
+            pendingOAuthServiceKey = null
             if (service != null) {
                 viewModel.handleGoogleOAuthConsentResult(service, result.resultCode, result.data)
             }
@@ -349,12 +349,12 @@ private fun LavaRootApp(
 
     LaunchedEffect(viewModel) {
         viewModel.oauthConsentEvents.collect { consentEvent ->
-            pendingOAuthService = consentEvent.service
+            pendingOAuthServiceKey = consentEvent.service.key
             runCatching {
                 val req = IntentSenderRequest.Builder(consentEvent.intentSender).build()
                 googleOAuthConsentLauncher.launch(req)
             }.onFailure {
-                pendingOAuthService = null
+                pendingOAuthServiceKey = null
                 viewModel.handleGoogleOAuthConsentResult(consentEvent.service, Activity.RESULT_CANCELED, null)
             }
         }
@@ -811,12 +811,17 @@ private fun LavaRootApp(
                     title = "Voice Studio",
                     onBack = { currentDestination = LavaDestination.HOME },
                 ) { contentModifier ->
+                    val onSelectVoiceStable = remember(viewModel) { viewModel::setSelectedVoiceName }
+                    val onSelectStyleStable = remember(viewModel) { viewModel::setConversationStyle }
+                    val configuredApiKey = remember(uiState.preferences.customGeminiApiKey, uiState.isApiKeyConfigured) {
+                        viewModel.getConfiguredApiKey()
+                    }
                     VoiceStudioScreen(
                         selectedVoiceName = uiState.preferences.selectedVoiceName,
                         conversationStyle = uiState.preferences.conversationStyle,
-                        apiKey = viewModel.getConfiguredApiKey(),
-                        onSelectVoice = viewModel::setSelectedVoiceName,
-                        onSelectConversationStyle = viewModel::setConversationStyle,
+                        apiKey = configuredApiKey,
+                        onSelectVoice = onSelectVoiceStable,
+                        onSelectConversationStyle = onSelectStyleStable,
                         modifier = contentModifier,
                     )
                 }

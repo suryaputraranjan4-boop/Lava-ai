@@ -277,28 +277,39 @@ private class GeminiVoiceStudioService {
                 )
             }
 
-            val url =
-                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=$apiKey"
-            val request = Request.Builder()
-                .url(url)
-                .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-                .build()
+            val ttsModels = listOf("gemini-3.8-flash-lite-tts", "gemini-2.5-flash-preview-tts")
+            var pcmBytes: ByteArray? = null
+            var lastErr = "Preview unavailable"
+            for (ttsModel in ttsModels) {
+                val url = "https://generativelanguage.googleapis.com/v1beta/models/$ttsModel:generateContent"
+                val request = Request.Builder()
+                    .url(url)
+                    .header("x-goog-api-key", apiKey.trim())
+                    .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                    .build()
 
-            val pcmBytes = httpClient.newCall(request).execute().use { response ->
-                val body = response.body?.string().orEmpty()
-                if (!response.isSuccessful) {
-                    val err = runCatching {
-                        JSONObject(body).optJSONObject("error")?.optString("message").orEmpty()
-                    }.getOrDefault("")
-                    throw IllegalStateException(
-                        if (err.isNotBlank()) err else "Preview unavailable (HTTP ${response.code})"
-                    )
+                val bytes = httpClient.newCall(request).execute().use { response ->
+                    val body = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) {
+                        val err = runCatching {
+                            JSONObject(body).optJSONObject("error")?.optString("message").orEmpty()
+                        }.getOrDefault("")
+                        lastErr = if (err.isNotBlank()) err else "Preview unavailable (HTTP ${response.code})"
+                        null
+                    } else {
+                        extractAudioBytes(body)
+                    }
                 }
-                extractAudioBytes(body)
-                    ?: throw IllegalStateException("No audio returned for ${voice.name}")
+                if (bytes != null) {
+                    pcmBytes = bytes
+                    break
+                }
             }
 
-            playPcm24k(pcmBytes, onPlaybackStarted)
+            playPcm24k(
+                pcmBytes ?: throw IllegalStateException(lastErr),
+                onPlaybackStarted
+            )
         }
     }
 
@@ -405,19 +416,27 @@ fun VoiceStudioScreen(
     val studioService = remember { GeminiVoiceStudioService() }
 
     var voices by remember { mutableStateOf(StudioGeminiVoiceCatalog.officialVoices) }
+    var currentVoiceName by remember { mutableStateOf(selectedVoiceName) }
     var selectedCategory by remember { mutableStateOf(StudioVoiceCategoryFilter.ALL) }
     var searchQuery by remember { mutableStateOf("") }
     var syncingCatalog by remember { mutableStateOf(false) }
     var syncStatusNote by remember { mutableStateOf<String?>(null) }
+    var appliedToastText by remember { mutableStateOf<String?>(null) }
 
     var loadingPreviewVoice by remember { mutableStateOf<String?>(null) }
     var playingPreviewVoice by remember { mutableStateOf<String?>(null) }
     var previewJob by remember { mutableStateOf<Job?>(null) }
     var feedbackMessage by remember { mutableStateOf<String?>(null) }
 
-    val activeProfile = remember(selectedVoiceName, voices) {
-        voices.firstOrNull { it.name.equals(selectedVoiceName, ignoreCase = true) }
-            ?: StudioGeminiVoiceCatalog.findByName(selectedVoiceName)
+    LaunchedEffect(selectedVoiceName) {
+        if (!currentVoiceName.equals(selectedVoiceName, ignoreCase = true)) {
+            currentVoiceName = selectedVoiceName
+        }
+    }
+
+    val activeProfile = remember(currentVoiceName, voices) {
+        voices.firstOrNull { it.name.equals(currentVoiceName, ignoreCase = true) }
+            ?: StudioGeminiVoiceCatalog.findByName(currentVoiceName)
     }
 
     val filteredVoices = remember(voices, selectedCategory, searchQuery) {
@@ -436,14 +455,30 @@ fun VoiceStudioScreen(
             syncingCatalog = true
             studioService.fetchRemoteVoices(apiKey)
                 .onSuccess { merged ->
-                    voices = merged
-                    syncStatusNote = "${merged.size} official Gemini voices ready"
+                    if (merged.size > voices.size) {
+                        voices = merged
+                    }
+                    syncStatusNote = "${merged.size} official Gemini voices ready • Tap any voice to apply"
                 }
                 .onFailure {
-                    syncStatusNote = "30 built-in Gemini voices ready"
+                    syncStatusNote = "30 official Gemini voices ready • Tap any voice to apply"
                 }
             syncingCatalog = false
         }
+    }
+
+    LaunchedEffect(appliedToastText) {
+        if (!appliedToastText.isNullOrBlank()) {
+            delay(2200L)
+            appliedToastText = null
+        }
+    }
+
+    fun selectVoiceImmediately(voice: StudioGeminiVoiceProfile) {
+        feedbackMessage = null
+        currentVoiceName = voice.name
+        appliedToastText = "Voice changed to ${voice.name}"
+        onSelectVoice(voice.name)
     }
 
     fun togglePreview(voice: StudioGeminiVoiceProfile) {
@@ -622,6 +657,39 @@ fun VoiceStudioScreen(
                     }
 
                     AnimatedVisibility(
+                        visible = !appliedToastText.isNullOrBlank(),
+                        enter = fadeIn(tween(150)) + expandVertically(tween(180, easing = FastOutSlowInEasing)),
+                        exit = fadeOut(tween(150)) + shrinkVertically(tween(180, easing = FastOutSlowInEasing))
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.50f))
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.CheckCircle,
+                                    contentDescription = "Voice applied",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = appliedToastText.orEmpty(),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                    }
+
+                    AnimatedVisibility(
                         visible = !feedbackMessage.isNullOrBlank(),
                         enter = fadeIn(tween(200)) + expandVertically(tween(220, easing = FastOutSlowInEasing)),
                         exit = fadeOut(tween(180)) + shrinkVertically(tween(200, easing = FastOutSlowInEasing))
@@ -681,19 +749,8 @@ fun VoiceStudioScreen(
                         isSelected = isSelected,
                         isLoadingPreview = loadingPreviewVoice == voice.name,
                         isPlayingPreview = playingPreviewVoice == voice.name,
-                        onSelect = {
-                            feedbackMessage = null
-                            onSelectVoice(voice.name)
-                        },
+                        onSelect = { selectVoiceImmediately(voice) },
                         onPreviewClick = { togglePreview(voice) },
-                        modifier = Modifier.animateItem(
-                            fadeInSpec = tween(220, easing = FastOutSlowInEasing),
-                            fadeOutSpec = tween(160, easing = FastOutSlowInEasing),
-                            placementSpec = spring(
-                                dampingRatio = Spring.DampingRatioNoBouncy,
-                                stiffness = Spring.StiffnessMediumLow
-                            )
-                        )
                     )
                 }
             }
@@ -878,44 +935,34 @@ private fun VoiceStudioCard(
     val primary = MaterialTheme.colorScheme.primary
     val borderColor by animateColorAsState(
         targetValue = if (isSelected) primary else MaterialTheme.colorScheme.outline.copy(alpha = 0.25f),
-        animationSpec = tween(220, easing = FastOutSlowInEasing),
+        animationSpec = tween(160, easing = FastOutSlowInEasing),
         label = "voice_card_border"
     )
     val containerColor by animateColorAsState(
         targetValue = if (isSelected) {
-            primary.copy(alpha = 0.14f)
+            primary.copy(alpha = 0.16f)
         } else {
             MaterialTheme.colorScheme.surfaceContainerLow
         },
-        animationSpec = tween(220, easing = FastOutSlowInEasing),
+        animationSpec = tween(160, easing = FastOutSlowInEasing),
         label = "voice_card_bg"
-    )
-    val cardScale by animateFloatAsState(
-        targetValue = if (isSelected) 1.01f else 1f,
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioMediumBouncy,
-            stiffness = Spring.StiffnessMediumLow
-        ),
-        label = "voice_card_scale"
     )
 
     Surface(
+        onClick = onSelect,
         modifier = modifier
             .fillMaxWidth()
-            .scale(cardScale)
-            .clip(RoundedCornerShape(18.dp))
-            .clickable(onClick = onSelect)
             .testTag("voice_card_${voice.name.lowercase()}"),
         shape = RoundedCornerShape(18.dp),
         color = containerColor,
-        border = BorderStroke(if (isSelected) 1.4.dp else 1.dp, borderColor)
+        border = BorderStroke(if (isSelected) 1.5.dp else 1.dp, borderColor)
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 14.dp),
+                .padding(horizontal = 14.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Box(
                 modifier = Modifier
@@ -998,13 +1045,34 @@ private fun VoiceStudioCard(
                 }
             }
 
-            if (isSelected) {
-                Icon(
-                    imageVector = Icons.Filled.CheckCircle,
-                    contentDescription = "Selected voice",
-                    tint = primary,
-                    modifier = Modifier.size(22.dp)
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = if (isSelected) primary else MaterialTheme.colorScheme.surfaceContainerHigh,
+                border = BorderStroke(
+                    1.dp,
+                    if (isSelected) primary else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
                 )
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    if (isSelected) {
+                        Icon(
+                            imageVector = Icons.Filled.CheckCircle,
+                            contentDescription = "Selected voice",
+                            tint = Color.Black,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
+                    Text(
+                        text = if (isSelected) "Active" else "Use",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (isSelected) Color.Black else MaterialTheme.colorScheme.onSurface
+                    )
+                }
             }
         }
     }

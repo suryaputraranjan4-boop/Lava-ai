@@ -6,9 +6,9 @@ import com.example.model.ConversationStyleMode
 import com.example.model.GoogleConnectorService
 import com.example.model.LavaCommand
 import com.example.service.AutonomousTaskGuard
-import com.example.ui.screens.GeminiVoiceCatalog
-import com.example.ui.screens.GeminiVoiceGender
-import com.example.ui.screens.VoiceCategoryFilter
+import com.example.ui.screens.StudioGeminiVoiceCatalog
+import com.example.ui.screens.StudioGeminiVoiceGender
+import com.example.ui.screens.StudioVoiceCategoryFilter
 import com.example.visualization.FloatingPanelKind
 import com.example.visualization.LavaVisualExplanationEngine
 import com.example.visualization.Motion3DKind
@@ -305,25 +305,25 @@ class VisualizationSystemTest {
 
     @Test
     fun voiceStudioCatalog_exposesAll30OfficialGeminiVoicesAndFilters() {
-        val allVoices = GeminiVoiceCatalog.officialVoices
+        val allVoices = StudioGeminiVoiceCatalog.officialVoices
         assertEquals(30, allVoices.size)
         assertEquals(30, allVoices.map { it.name.lowercase() }.toSet().size)
-        assertEquals(14, allVoices.count { it.gender == GeminiVoiceGender.FEMALE })
-        assertEquals(16, allVoices.count { it.gender == GeminiVoiceGender.MALE })
-        assertEquals("Aoede", GeminiVoiceCatalog.DEFAULT_VOICE_NAME)
-        assertEquals("Aoede", GeminiVoiceCatalog.findByName("unknown_voice").name)
-        assertEquals("Charon", GeminiVoiceCatalog.findByName("charon").name)
+        assertEquals(14, allVoices.count { it.gender == StudioGeminiVoiceGender.FEMALE })
+        assertEquals(16, allVoices.count { it.gender == StudioGeminiVoiceGender.MALE })
+        assertEquals("Aoede", StudioGeminiVoiceCatalog.DEFAULT_VOICE_NAME)
+        assertEquals("Aoede", StudioGeminiVoiceCatalog.findByName("unknown_voice").name)
+        assertEquals("Charon", StudioGeminiVoiceCatalog.findByName("charon").name)
 
-        val femaleOnly = GeminiVoiceCatalog.filterVoices(category = VoiceCategoryFilter.FEMALE)
-        val maleOnly = GeminiVoiceCatalog.filterVoices(category = VoiceCategoryFilter.MALE)
+        val femaleOnly = StudioGeminiVoiceCatalog.filterVoices(category = StudioVoiceCategoryFilter.FEMALE)
+        val maleOnly = StudioGeminiVoiceCatalog.filterVoices(category = StudioVoiceCategoryFilter.MALE)
         assertEquals(14, femaleOnly.size)
         assertEquals(16, maleOnly.size)
 
-        val searchFenrir = GeminiVoiceCatalog.filterVoices(query = "fenrir")
+        val searchFenrir = StudioGeminiVoiceCatalog.filterVoices(query = "fenrir")
         assertEquals(1, searchFenrir.size)
         assertEquals("Fenrir", searchFenrir.first().name)
 
-        val merged = GeminiVoiceCatalog.mergeWithRemoteVoicesJson(
+        val merged = StudioGeminiVoiceCatalog.mergeWithRemoteVoicesJson(
             """{"voices":[{"name":"voices/Aoede"},{"name":"voices/Puck"},{"name":"voices/NovaTest"}]}"""
         )
         assertEquals(31, merged.size)
