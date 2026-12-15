@@ -34,8 +34,8 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 
 private const val TAG = "ScreenCaptureManager"
-private const val MAX_FRAME_EDGE_PX = 1080
-private const val JPEG_QUALITY = 85
+private const val MAX_FRAME_EDGE_PX = 900
+private const val JPEG_QUALITY = 74
 
 data class CapturedScreenFrame(
     val bitmap: Bitmap,

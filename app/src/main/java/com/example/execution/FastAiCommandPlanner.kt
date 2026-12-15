@@ -5,6 +5,7 @@ import com.example.model.InstalledAppInfo
 import com.example.model.ScrollDirection
 import java.net.URLEncoder
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -58,8 +59,9 @@ class FastAiCommandPlanner(
                     .take(45)
                     .joinToString(", ")
 
-                val payloadJson = buildRequestJson(rawCommand, appHints)
-                for (model in FAST_PLANNER_MODELS) {
+                val orderedModels = orderPlannerModelsAvoidingBusy()
+                for (model in orderedModels) {
+                    val payloadJson = buildRequestJson(rawCommand, appHints, model)
                     val responseText = runCatching {
                         callGeminiJson(model, key, payloadJson)
                     }.getOrNull() ?: continue
@@ -85,29 +87,39 @@ class FastAiCommandPlanner(
             .post(body)
             .build()
 
-        httpClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                Log.w(TAG, "FastAiCommandPlanner model=$modelId HTTP ${resp.code}")
-                return null
+        return try {
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    when (resp.code) {
+                        429 -> busyPlannerUntilMs[modelId] = System.currentTimeMillis() + 60_000L
+                        500, 502, 503, 504 -> busyPlannerUntilMs[modelId] = System.currentTimeMillis() + 45_000L
+                    }
+                    Log.w(TAG, "FastAiCommandPlanner model=$modelId HTTP ${resp.code}")
+                    return null
+                }
+                val raw = resp.body?.string().orEmpty()
+                if (raw.isBlank()) return null
+                val root = parseJsonObject(raw) ?: return null
+                val candidates = root["candidates"] as? List<*> ?: return null
+                val first = candidates.firstOrNull() as? Map<*, *> ?: return null
+                val content = first["content"] as? Map<*, *> ?: return null
+                val parts = content["parts"] as? List<*> ?: return null
+                val sb = StringBuilder()
+                for (part in parts) {
+                    val pMap = part as? Map<*, *> ?: continue
+                    val text = pMap["text"]?.toString().orEmpty()
+                    if (text.isNotBlank()) sb.append(text)
+                }
+                sb.toString().trim().takeIf { it.isNotEmpty() }
             }
-            val raw = resp.body?.string().orEmpty()
-            if (raw.isBlank()) return null
-            val root = parseJsonObject(raw) ?: return null
-            val candidates = root["candidates"] as? List<*> ?: return null
-            val first = candidates.firstOrNull() as? Map<*, *> ?: return null
-            val content = first["content"] as? Map<*, *> ?: return null
-            val parts = content["parts"] as? List<*> ?: return null
-            val sb = StringBuilder()
-            for (part in parts) {
-                val pMap = part as? Map<*, *> ?: continue
-                val text = pMap["text"]?.toString().orEmpty()
-                if (text.isNotBlank()) sb.append(text)
-            }
-            return sb.toString().trim().takeIf { it.isNotEmpty() }
+        } catch (e: Exception) {
+            busyPlannerUntilMs[modelId] = System.currentTimeMillis() + 25_000L
+            Log.w(TAG, "FastAiCommandPlanner model=$modelId error=${e.javaClass.simpleName}")
+            null
         }
     }
 
-    private fun buildRequestJson(rawCommand: String, appHints: String): String {
+    private fun buildRequestJson(rawCommand: String, appHints: String, modelId: String): String {
         val systemPrompt = """
             You are LAVA's Command Understanding & Step Decomposition Engine for English, Hindi, and Hinglish (including spoken typos like "than" for "then").
             ALWAYS DO TWO STAGES BEFORE RESPONDING:
@@ -125,7 +137,7 @@ class FastAiCommandPlanner(
               CORRECT (2 direct steps): {"is_action":true,"understood_goal":"Search 'anything' on YouTube, then search 'anything' on Chrome","steps":[{"action":"search","app":"YouTube","query":"anything"},{"action":"search","app":"Chrome","query":"anything"}]}
             - Preserve genuine multi-word search queries like "Tom and Jerry" intact.
             - Keep native apps native (never substitute Chrome for YouTube/Spotify/WhatsApp/Instagram).
-            Allowed step actions:
+            Allowed step actions (NO step limit — generate as many sequential steps as the complete multi-app task requires):
             - {"action":"open_app","app":"<AppName>"} (ONLY when user just wants to open an app with no direct search/chat/call)
             - {"action":"search","app":"<AppName>","query":"<PureSearchQueryOnly>"} (directly opens app to search results in 1 step)
             - {"action":"whatsapp_message","recipient":"<NameOrNumber>","message":"<Body>"} (directly opens contact chat & auto-sends)
@@ -138,6 +150,14 @@ class FastAiCommandPlanner(
             - {"action":"back"}
             - {"action":"home"}
             - {"action":"notification_panel","panel_action":"open|close|open_quick_settings|expand_full"}
+            - {"action":"wait_operation","operation":"ai_image_generation|ai_video_generation|file_download|apk_download|app_installation|file_upload|cloud_processing|video_rendering|document_generation|data_processing|large_file_transfer","hint":"<OptionalFileOrPkgHint>","output_key":"<ContextKey>"}
+            - {"action":"wait_condition","appear":"<OptionalButtonOrText>","disappear":"<OptionalLoadingText>","percentage":100,"app":"<OptionalApp>"}
+            - {"action":"wait_time","mode":"relative|absolute","duration_ms":60000,"clock_time":"<Optional e.g. 3:15 PM>","message":"<ReminderText>"}
+            - {"action":"notify_user","message":"<NotificationText>"}
+            - {"action":"file_op","file_action":"create_folder|move|copy|create|save|zip|verify","source":"<PathOrKey>","target":"<TargetPath>","content":"<OptionalText>","output_key":"<ContextKey>"}
+            - {"action":"install_apk","source_key":"downloaded_apk","package":"<OptionalPkg>"}
+            - {"action":"share_attach","app":"<WhatsApp|Gmail|Google Drive|Instagram>","recipient":"<OptionalRecipient>","input_key":"<ContextKey>","text":"<OptionalCaptionOrBody>"}
+            - {"action":"confirm_user","prompt":"<Consequential action requiring user approval, e.g. publish post or submit form>"}
             Return ONLY valid JSON: {"is_action":boolean,"understood_goal":string,"summary":string,"steps":[...]}.
         """.trimIndent()
 
@@ -150,18 +170,39 @@ class FastAiCommandPlanner(
             }
         }
 
-        return """{"systemInstruction":{"parts":[{"text":${quoteJson(systemPrompt)}}]},"contents":[{"role":"user","parts":[{"text":${quoteJson(userPrompt)}}]}],"generationConfig":{"temperature":0.0,"maxOutputTokens":512,"responseMimeType":"application/json","thinkingConfig":{"thinkingBudget":0}}}"""
+        val thinkingJson = if (modelId.contains("3.5-flash-lite")) {
+            """"thinkingConfig":{"thinkingBudget":0}"""
+        } else {
+            """"thinkingConfig":{"thinkingLevel":"minimal"}"""
+        }
+
+        return """{"systemInstruction":{"parts":[{"text":${quoteJson(systemPrompt)}}]},"contents":[{"role":"user","parts":[{"text":${quoteJson(userPrompt)}}]}],"generationConfig":{"temperature":0.0,"maxOutputTokens":2048,"responseMimeType":"application/json",$thinkingJson}}"""
     }
 
     companion object {
         private const val TAG = "FastAiCommandPlanner"
         private const val GEMINI_REST_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
-        private val FAST_PLANNER_MODELS = listOf(
-            "gemini-2.5-flash-lite",
-            "gemini-2.5-flash",
+        val FAST_PLANNER_MODELS = listOf(
+            "gemini-3.5-flash-lite",
+            "gemini-4-hydrogen",
             "gemini-3.8-flash",
         )
+        private val busyPlannerUntilMs = ConcurrentHashMap<String, Long>()
+
+        fun orderPlannerModelsAvoidingBusy(nowMs: Long = System.currentTimeMillis()): List<String> {
+            val healthy = ArrayList<String>(FAST_PLANNER_MODELS.size)
+            val busy = ArrayList<Pair<String, Long>>()
+            for (model in FAST_PLANNER_MODELS) {
+                val until = busyPlannerUntilMs[model] ?: 0L
+                if (until <= nowMs) {
+                    healthy.add(model)
+                } else {
+                    busy.add(model to until)
+                }
+            }
+            return healthy + busy.sortedBy { it.second }.map { it.first }
+        }
 
         private fun quoteJson(value: String): String {
             val sb = StringBuilder(value.length + 16)
@@ -474,6 +515,176 @@ class FastAiCommandPlanner(
                                 actionKind = StepActionKind.NOTIFICATION_PANEL,
                                 mode = StepExecutionMode.DIRECT,
                                 panelAction = panelAction,
+                            )
+                        )
+                    }
+
+                    "wait_operation" -> {
+                        val opName = item.str("operation").uppercase(Locale.US)
+                        val opKind = runCatching { WaitOperationKind.valueOf(opName) }
+                            .getOrDefault(WaitOperationKind.CLOUD_PROCESSING)
+                        val hint = item.str("hint").ifBlank { null }
+                        val outKey = item.str("output_key").ifBlank { null }
+                        built.add(
+                            ExecutionStep(
+                                id = "ai_wait_op_$i",
+                                index = built.size + 1,
+                                title = "Wait for ${opKind.name.lowercase(Locale.US).replace('_', ' ')}",
+                                actionKind = StepActionKind.WAIT_FOR_OPERATION,
+                                mode = StepExecutionMode.ACCESSIBILITY_UI,
+                                detail = "Monitor using Waiting Operation Interval & verify completion",
+                                waitOperationKind = opKind,
+                                textPayload = hint,
+                                targetPackage = activePkg,
+                                contextOutputKey = outKey,
+                            )
+                        )
+                    }
+
+                    "wait_condition" -> {
+                        val appear = item.str("appear").ifBlank { null }
+                        val disappear = item.str("disappear").ifBlank { null }
+                        val pct = (item["percentage"] as? Number)?.toInt()?.takeIf { it in 1..100 }
+                        val appRaw = item.str("app").ifBlank { null }
+                        val resolved = appRaw?.let { StepExecutionPlanner.resolveInstalledApp(it, installedApps) }
+                        built.add(
+                            ExecutionStep(
+                                id = "ai_wait_cond_$i",
+                                index = built.size + 1,
+                                title = when {
+                                    appear != null -> "Wait until \"$appear\" appears"
+                                    disappear != null -> "Wait until \"$disappear\" disappears"
+                                    pct != null -> "Wait until $pct% reached"
+                                    else -> "Wait for screen condition"
+                                },
+                                actionKind = StepActionKind.WAIT_FOR_CONDITION,
+                                mode = StepExecutionMode.ACCESSIBILITY_UI,
+                                waitOperationKind = WaitOperationKind.UI_CONDITION,
+                                waitConditionText = appear,
+                                waitDisappearText = disappear,
+                                waitTargetPercentage = pct,
+                                targetElementQuery = appear,
+                                targetAppQuery = resolved?.label ?: appRaw,
+                                targetPackage = resolved?.packageName ?: activePkg,
+                            )
+                        )
+                    }
+
+                    "wait_time" -> {
+                        val modeStr = item.str("mode").lowercase(Locale.US)
+                        val clockStr = item.str("clock_time")
+                        val durMs = (item["duration_ms"] as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L
+                        val msg = item.str("message").ifBlank { "Scheduled time reached." }
+                        val absParsed = if (modeStr == "absolute" || clockStr.isNotBlank()) {
+                            NaturalTimeParser.parseAbsoluteTime("at $clockStr")
+                        } else {
+                            null
+                        }
+                        val effectiveMode = if (absParsed != null) TimeWaitMode.ABSOLUTE_CLOCK_TIME else TimeWaitMode.RELATIVE_DURATION
+                        built.add(
+                            ExecutionStep(
+                                id = "ai_wait_time_$i",
+                                index = built.size + 1,
+                                title = if (absParsed != null) "Wait until ${absParsed.displayTimeLabel}" else "Wait ${NaturalTimeParser.formatDuration(durMs)}",
+                                actionKind = StepActionKind.WAIT_FOR_TIME,
+                                mode = StepExecutionMode.DIRECT,
+                                waitMs = if (absParsed != null) absParsed.durationMs else durMs,
+                                timeWaitMode = effectiveMode,
+                                targetEpochMs = absParsed?.targetEpochMs ?: 0L,
+                                textPayload = msg,
+                            )
+                        )
+                    }
+
+                    "notify_user" -> {
+                        val msg = item.str("message").ifBlank { "Task update ready." }
+                        built.add(
+                            ExecutionStep(
+                                id = "ai_notify_$i",
+                                index = built.size + 1,
+                                title = "Notify user",
+                                actionKind = StepActionKind.NOTIFY_USER,
+                                mode = StepExecutionMode.DIRECT,
+                                textPayload = msg,
+                            )
+                        )
+                    }
+
+                    "file_op" -> {
+                        val fa = item.str("file_action").ifBlank { "verify" }
+                        val src = item.str("source").ifBlank { null }
+                        val tgt = item.str("target").ifBlank { null }
+                        val content = item.str("content").ifBlank { null }
+                        val outKey = item.str("output_key").ifBlank { null }
+                        built.add(
+                            ExecutionStep(
+                                id = "ai_file_$i",
+                                index = built.size + 1,
+                                title = "File: $fa ${src.orEmpty()}".trim(),
+                                actionKind = StepActionKind.FILE_OPERATION,
+                                mode = StepExecutionMode.DIRECT,
+                                fileAction = fa,
+                                fileSourcePath = src,
+                                fileTargetPath = tgt,
+                                textPayload = content,
+                                contextOutputKey = outKey,
+                            )
+                        )
+                    }
+
+                    "install_apk" -> {
+                        val srcKey = item.str("source_key").ifBlank { "downloaded_apk" }
+                        val pkg = item.str("package").ifBlank { null }
+                        built.add(
+                            ExecutionStep(
+                                id = "ai_install_$i",
+                                index = built.size + 1,
+                                title = "Install application",
+                                actionKind = StepActionKind.INSTALL_APK,
+                                mode = StepExecutionMode.ACCESSIBILITY_UI,
+                                targetPackage = pkg,
+                                waitOperationKind = WaitOperationKind.APP_INSTALLATION,
+                                contextInputKey = srcKey,
+                                contextOutputKey = "installed_package",
+                            )
+                        )
+                    }
+
+                    "share_attach" -> {
+                        val appRaw = StepExecutionPlanner.cleanAppNameQuery(item.str("app"))
+                        val resolved = StepExecutionPlanner.resolveInstalledApp(appRaw, installedApps)
+                        val recipient = item.str("recipient").ifBlank { null }
+                        val inputKey = item.str("input_key").ifBlank { "latest_download" }
+                        val text = item.str("text").ifBlank { null }
+                        activePkg = resolved?.packageName ?: activePkg
+                        activeLabel = resolved?.label ?: appRaw.ifBlank { activeLabel }
+                        built.add(
+                            ExecutionStep(
+                                id = "ai_share_$i",
+                                index = built.size + 1,
+                                title = "Share/attach via ${activeLabel ?: "app"}",
+                                actionKind = StepActionKind.SHARE_OR_ATTACH_CONTENT,
+                                mode = StepExecutionMode.ACCESSIBILITY_UI,
+                                targetAppQuery = activeLabel,
+                                targetPackage = activePkg,
+                                recipient = recipient,
+                                textPayload = text,
+                                contextInputKey = inputKey,
+                            )
+                        )
+                    }
+
+                    "confirm_user" -> {
+                        val prompt = item.str("prompt").ifBlank { "Confirm consequential action" }
+                        built.add(
+                            ExecutionStep(
+                                id = "ai_confirm_$i",
+                                index = built.size + 1,
+                                title = "Confirm: ${prompt.take(40)}",
+                                actionKind = StepActionKind.USER_CONFIRMATION_GATE,
+                                mode = StepExecutionMode.DIRECT,
+                                textPayload = prompt,
+                                requiresConfirmation = true,
                             )
                         )
                     }

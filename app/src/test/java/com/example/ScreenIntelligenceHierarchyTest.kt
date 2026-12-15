@@ -41,9 +41,13 @@ import com.example.screen.HierarchicalTargetRecognizer
 import com.example.screen.KavyaVisionInteractionEngine
 import com.example.screen.KavyaVisionParser
 import com.example.screen.LocalMatchMethod
+import com.example.screen.NormalizedBoundingBox
+import com.example.screen.OcrTextCandidate
 import com.example.screen.OpenCvMatchValidator
 import com.example.screen.PixelBounds
+import com.example.screen.PrecisionCoordinateMapper
 import com.example.screen.RecognitionLevel
+import com.example.screen.ScreenOcrMatcher
 import com.example.screen.ShortLivedRecognitionCache
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
@@ -1006,11 +1010,23 @@ class ScreenIntelligenceHierarchyTest {
     }
 
     @Test
-    fun visionFallbackUsesNonRetiredGemini38And31ProModels_andParsesSemanticRole() {
+    fun visionFallbackUsesCheapFastGaModelsFirst_andAutoNormalizes1000ScaleBoxes() {
+        val cheapModels = KavyaVisionInteractionEngine.CHEAP_FAST_VISION_MODELS
+        assertEquals(listOf("gemini-3.5-flash-lite", "gemini-4-hydrogen"), cheapModels)
+
         val models = KavyaVisionInteractionEngine.VISION_FALLBACK_MODELS
-        assertTrue(models.contains("gemini-3.8-flash"))
-        assertTrue(models.contains("gemini-3.1-pro-preview"))
-        assertTrue(models.none { it.contains("gemini-2.0") || it.contains("gemini-2.5") })
+        assertEquals(listOf("gemini-3.5-flash-lite", "gemini-4-hydrogen", "gemini-3.8-flash"), models)
+        assertTrue(models.none { it.contains("gemini-2.0") || it.contains("gemini-2.5") || it.contains("preview") })
+
+        // Busy-line cooldown skips overloaded 429/503 model immediately on subsequent requests!
+        KavyaVisionInteractionEngine.clearBusyCooldowns()
+        val t0 = 100_000L
+        KavyaVisionInteractionEngine.markModelBusy("gemini-3.5-flash-lite", 60_000L, nowMs = t0)
+        val avoidingBusy = KavyaVisionInteractionEngine.orderModelsAvoidingBusy(models, nowMs = t0 + 1_000L)
+        assertEquals(listOf("gemini-4-hydrogen", "gemini-3.8-flash"), avoidingBusy)
+        val afterRecovery = KavyaVisionInteractionEngine.orderModelsAvoidingBusy(models, nowMs = t0 + 65_000L)
+        assertEquals("gemini-3.5-flash-lite", afterRecovery.first())
+        KavyaVisionInteractionEngine.clearBusyCooldowns()
 
         val sampleJson = """
             {
@@ -1021,6 +1037,7 @@ class ScreenIntelligenceHierarchyTest {
                 "confidence": 0.94,
                 "normalized_x": 0.50,
                 "normalized_y": 0.12,
+                "box_2d": [100, 200, 140, 800],
                 "semantic_role": "ADDRESS_INPUT",
                 "visual_evidence": "Top browser omnibox pill"
               }
@@ -1031,6 +1048,174 @@ class ScreenIntelligenceHierarchyTest {
         assertNotNull(action)
         assertEquals(SemanticUiRole.ADDRESS_INPUT, action!!.semanticRole)
         assertEquals("Top browser omnibox pill", action.visualEvidence)
+        // [100, 200, 140, 800] in [0..1000] scale must auto-normalize cleanly to [0.10, 0.20, 0.14, 0.80]
+        assertNotNull(action.boundingBox)
+        assertEquals(0.10f, action.boundingBox!!.yMin, 0.001f)
+        assertEquals(0.20f, action.boundingBox!!.xMin, 0.001f)
+        assertEquals(0.14f, action.boundingBox!!.yMax, 0.001f)
+        assertEquals(0.80f, action.boundingBox!!.xMax, 0.001f)
+        val center = action.resolveNormalizedPoint()!!
+        assertEquals(0.50f, center.x, 0.001f)
+        assertEquals(0.12f, center.y, 0.001f)
+
+        // Direct NormalizedBoundingBox.fromList also handles [0..1000] scale and rejects > 1000
+        assertNotNull(NormalizedBoundingBox.fromList(listOf(850f, 760f, 930f, 880f)))
+        assertNull(NormalizedBoundingBox.fromList(listOf(1200f, 760f, 1300f, 880f)))
+    }
+
+    @Test
+    fun lowConfidenceAccessibility_fallsThroughToOnDeviceScreenOcr_andThenToGeminiApi() = runTest {
+        var ocrCalls = 0
+        var geminiCalls = 0
+
+        // Case 1: Low-confidence L1 Accessibility (< 0.78) escalates to Level 3.5 Screen OCR and succeeds without calling Gemini!
+        val ocrResolved = HierarchicalTargetRecognizer.resolve(
+            tryLevel1Accessibility = {
+                HierarchicalRecognitionOutcome(
+                    verified = true,
+                    resolvedLevel = RecognitionLevel.LEVEL_1_ACCESSIBILITY,
+                    pixelX = 500,
+                    pixelY = 500,
+                    matchedLabel = "Partial weak match",
+                    confidence = 0.62f,
+                )
+            },
+            tryLevel2UiMemory = { null },
+            tryLevel3LocalOpenCv = { null },
+            tryLevelScreenOcr = {
+                ocrCalls++
+                HierarchicalRecognitionOutcome(
+                    verified = true,
+                    resolvedLevel = RecognitionLevel.LEVEL_3_5_SCREEN_OCR,
+                    pixelX = 820,
+                    pixelY = 1920,
+                    matchedLabel = "Continue",
+                    confidence = 0.88f,
+                )
+            },
+            tryLevel4GeminiFallback = {
+                geminiCalls++
+                error("Gemini must not run when Screen OCR resolves with high confidence")
+            },
+        )
+        assertTrue(ocrResolved.verified)
+        assertEquals(RecognitionLevel.LEVEL_3_5_SCREEN_OCR, ocrResolved.resolvedLevel)
+        assertEquals(820, ocrResolved.pixelX)
+        assertEquals(1920, ocrResolved.pixelY)
+        assertEquals(1, ocrCalls)
+        assertEquals(0, geminiCalls)
+        assertEquals(
+            listOf(
+                RecognitionLevel.LEVEL_1_ACCESSIBILITY,
+                RecognitionLevel.LEVEL_2_UI_MEMORY,
+                RecognitionLevel.LEVEL_3_LOCAL_OPENCV,
+                RecognitionLevel.LEVEL_3_5_SCREEN_OCR,
+            ),
+            ocrResolved.diagnostics.levelsAttempted,
+        )
+
+        // Case 2: Low-confidence Accessibility + OCR miss escalates cleanly to Gemini Vision with full failure context!
+        var capturedContext = ""
+        val geminiResolved = HierarchicalTargetRecognizer.resolve(
+            tryLevel1Accessibility = {
+                HierarchicalRecognitionOutcome(
+                    verified = true,
+                    resolvedLevel = RecognitionLevel.LEVEL_1_ACCESSIBILITY,
+                    pixelX = 100,
+                    pixelY = 100,
+                    matchedLabel = "Weak node",
+                    confidence = 0.58f,
+                )
+            },
+            tryLevel2UiMemory = { null },
+            tryLevel3LocalOpenCv = { null },
+            tryLevelScreenOcr = {
+                HierarchicalRecognitionOutcome(
+                    verified = false,
+                    resolvedLevel = RecognitionLevel.NONE,
+                    reason = "OCR did not find icon-only button",
+                )
+            },
+            tryLevel4GeminiFallback = { ctx ->
+                capturedContext = ctx
+                HierarchicalRecognitionOutcome(
+                    verified = true,
+                    resolvedLevel = RecognitionLevel.LEVEL_4_GEMINI_FALLBACK,
+                    confidence = 0.91f,
+                )
+            },
+        )
+        assertTrue(geminiResolved.verified)
+        assertEquals(RecognitionLevel.LEVEL_4_GEMINI_FALLBACK, geminiResolved.resolvedLevel)
+        assertTrue(capturedContext.contains("low confidence"))
+        assertTrue(capturedContext.contains("L3.5 Screen OCR"))
+    }
+
+    @Test
+    fun screenOcrMatcher_mapsResizedScreenshotBoundsToExactDisplayCenter_andRejectsAmbiguity() {
+        // Resized screenshot is 450x1000 while physical display is 1080x2400 (exact 2.4x scale)
+        val candidates = listOf(
+            OcrTextCandidate(text = "Skip Ad", left = 350, top = 800, right = 430, bottom = 840, isWordElement = false),
+            OcrTextCandidate(text = "Subscribe", left = 40, top = 500, right = 160, bottom = 540, isWordElement = false),
+        )
+        val match = ScreenOcrMatcher.matchTarget(
+            targetQuery = "Skip Ad",
+            candidates = candidates,
+            screenshotWidth = 450,
+            screenshotHeight = 1000,
+            geometry = phoneGeometry,
+        )
+        assertTrue(match.verified)
+        assertNotNull(match.bounds)
+        // Screenshot center X = 390 / 449 * 1079 ~= 937, Y = 820 / 999 * 2399 ~= 1969
+        assertTrue("Expected X near 937, got ${match.pixelX}", match.pixelX in 930..945)
+        assertTrue("Expected Y near 1969, got ${match.pixelY}", match.pixelY in 1962..1976)
+
+        // Two identical OCR labels must be flagged ambiguous so Gemini disambiguates instead of blind-tapping.
+        val ambiguous = ScreenOcrMatcher.matchTarget(
+            targetQuery = "Follow",
+            candidates = listOf(
+                OcrTextCandidate("Follow", 300, 200, 400, 240),
+                OcrTextCandidate("Follow", 300, 500, 400, 540),
+            ),
+            screenshotWidth = 450,
+            screenshotHeight = 1000,
+            geometry = phoneGeometry,
+        )
+        assertFalse(ambiguous.verified)
+        assertTrue(ambiguous.isAmbiguous)
+    }
+
+    @Test
+    fun touchAccuracy_refusesToSnapVisualButtonPointOntoWideUnlabeledRowContainer() {
+        // Wide unlabeled horizontal row (0..1080, 400..700) whose center is (540, 550),
+        // while visual/OCR located the exact icon on the far right at (960, 550)!
+        val wideRow = UiElementSnapshot(
+            index = 0,
+            left = 0,
+            top = 400,
+            right = 1080,
+            bottom = 700,
+            text = null,
+            contentDescription = null,
+            packageName = "com.example.media",
+            isClickable = true,
+            canNativeClick = true,
+        )
+        val decision = AccessibilityUiMatcher.selectBestTarget(
+            pixelX = 960,
+            pixelY = 550,
+            targetLabel = "More options",
+            widthPx = phoneGeometry.widthPx,
+            heightPx = phoneGeometry.heightPx,
+            densityDpi = phoneGeometry.densityDpi,
+            activePackage = "com.example.media",
+            candidates = listOf(wideRow),
+        )
+        // Must preserve exact visual coordinate (960, 550) and NOT pull the tap to row center (540, 550)!
+        assertEquals(960, decision.pixelX)
+        assertEquals(550, decision.pixelY)
+        assertFalse(decision.wasRefinedByUiBounds)
     }
 
     @Test

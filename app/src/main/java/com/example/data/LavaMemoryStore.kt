@@ -72,6 +72,8 @@ object LavaMemoryTypes {
     const val WORKFLOW = "WORKFLOW"
     const val FAILURE_MEMORY = "FAILURE_MEMORY"
     const val EXECUTION_CHECKPOINT = "EXECUTION_CHECKPOINT"
+    const val SCHEDULED_TIME_TASK = "SCHEDULED_TIME_TASK"
+    const val LONG_HORIZON_WORKFLOW = "LONG_HORIZON_WORKFLOW"
 }
 
 data class LearnedUiSelector(
@@ -1383,6 +1385,69 @@ class LavaMemoryStore internal constructor(
                 updatedAt = now,
             )
         )
+    }
+
+    suspend fun saveScheduledTimeTask(task: com.example.execution.ScheduledTimeTask) {
+        val now = System.currentTimeMillis()
+        dao.upsert(
+            LavaMemoryRecord(
+                id = task.id,
+                memoryType = LavaMemoryTypes.SCHEDULED_TIME_TASK,
+                sessionId = "scheduler",
+                role = "SYSTEM",
+                content = task.label.take(200),
+                screenContext = task.status.name,
+                metadataJson = task.toJson(),
+                createdAt = if (task.createdAtMs > 0L) task.createdAtMs else now,
+                updatedAt = now,
+            )
+        )
+    }
+
+    suspend fun getScheduledTimeTask(taskId: String): com.example.execution.ScheduledTimeTask? {
+        val rec = dao.getById(taskId) ?: return null
+        if (rec.memoryType != LavaMemoryTypes.SCHEDULED_TIME_TASK) return null
+        return com.example.execution.ScheduledTimeTask.fromJson(rec.metadataJson)
+    }
+
+    suspend fun loadPendingScheduledTimeTasks(limit: Int = 50): List<com.example.execution.ScheduledTimeTask> {
+        return dao.getRecentByType(LavaMemoryTypes.SCHEDULED_TIME_TASK, limit)
+            .mapNotNull { com.example.execution.ScheduledTimeTask.fromJson(it.metadataJson) }
+            .filter { it.status == com.example.execution.ScheduledTaskStatus.PENDING }
+            .sortedBy { it.targetEpochMs }
+    }
+
+    suspend fun saveWorkflowCheckpointJson(
+        workflowId: String,
+        originalCommand: String,
+        status: String,
+        checkpointJson: String,
+    ) {
+        val now = System.currentTimeMillis()
+        val existing = dao.getById(workflowId)
+        dao.upsert(
+            LavaMemoryRecord(
+                id = workflowId,
+                memoryType = LavaMemoryTypes.LONG_HORIZON_WORKFLOW,
+                sessionId = "workflow",
+                role = "SYSTEM",
+                content = LavaMemoryHelper.sanitizeForStorage(originalCommand, maxChars = 240),
+                screenContext = status,
+                metadataJson = checkpointJson,
+                createdAt = existing?.createdAt ?: now,
+                updatedAt = now,
+            )
+        )
+    }
+
+    suspend fun loadLatestIncompleteWorkflowJson(): String? {
+        return dao.getRecentByType(LavaMemoryTypes.LONG_HORIZON_WORKFLOW, 12)
+            .firstOrNull { it.screenContext == "RUNNING" || it.screenContext == "PAUSED" || it.screenContext == "WAITING" }
+            ?.metadataJson
+    }
+
+    suspend fun deleteWorkflowCheckpoint(workflowId: String) {
+        dao.deleteById(workflowId)
     }
 
     companion object {

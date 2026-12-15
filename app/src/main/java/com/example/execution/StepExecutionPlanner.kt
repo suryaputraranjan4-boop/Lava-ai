@@ -39,6 +39,14 @@ enum class StepActionKind {
     NAVIGATE_HOME,
     NOTIFICATION_PANEL,
     WAIT_SETTLE,
+    WAIT_FOR_OPERATION,
+    WAIT_FOR_CONDITION,
+    WAIT_FOR_TIME,
+    NOTIFY_USER,
+    FILE_OPERATION,
+    INSTALL_APK,
+    SHARE_OR_ATTACH_CONTENT,
+    USER_CONFIRMATION_GATE,
     LIVE_AI_TOOL,
 }
 
@@ -59,6 +67,18 @@ data class ExecutionStep(
     val scrollDirection: ScrollDirection? = null,
     val panelAction: String? = null,
     val waitMs: Long = 0L,
+    val waitOperationKind: WaitOperationKind? = null,
+    val waitConditionText: String? = null,
+    val waitDisappearText: String? = null,
+    val waitTargetPercentage: Int? = null,
+    val timeWaitMode: TimeWaitMode? = null,
+    val targetEpochMs: Long = 0L,
+    val fileAction: String? = null,
+    val fileSourcePath: String? = null,
+    val fileTargetPath: String? = null,
+    val requiresConfirmation: Boolean = false,
+    val contextOutputKey: String? = null,
+    val contextInputKey: String? = null,
 )
 
 data class PlannedStepTask(
@@ -164,6 +184,15 @@ object StepExecutionPlanner {
             "playstore" to listOf("play store", "com.android.vending"),
             "messages" to listOf("messages", "com.google.android.apps.messaging"),
             "sms" to listOf("messages", "com.google.android.apps.messaging"),
+            "gemini" to listOf("gemini", "com.google.android.apps.bard"),
+            "google drive" to listOf("drive", "google drive", "com.google.android.apps.docs"),
+            "drive" to listOf("drive", "google drive", "com.google.android.apps.docs"),
+            "gmail" to listOf("gmail", "com.google.android.gm"),
+            "google maps" to listOf("maps", "google maps", "com.google.android.apps.maps"),
+            "maps" to listOf("maps", "google maps", "com.google.android.apps.maps"),
+            "gallery" to listOf("gallery", "photos", "google photos", "com.google.android.apps.photos"),
+            "photos" to listOf("photos", "google photos", "gallery", "com.google.android.apps.photos"),
+            "files" to listOf("files", "com.google.android.apps.nbu.files"),
         )
         aliasMap[q]?.forEach { target ->
             installedApps.firstOrNull {
@@ -244,6 +273,8 @@ object StepExecutionPlanner {
         rawInput: String,
         installedApps: List<InstalledAppInfo> = emptyList(),
         taskId: String = "task_${System.currentTimeMillis()}",
+        nowMs: Long = System.currentTimeMillis(),
+        timeZone: java.util.TimeZone = java.util.TimeZone.getDefault(),
     ): CommandClassification {
         val trimmed = rawInput.trim()
         if (trimmed.isEmpty()) return CommandClassification.NormalChat
@@ -259,8 +290,20 @@ object StepExecutionPlanner {
             return CommandClassification.NormalChat
         }
 
+        // 0. Pure single-intent Time-Based Reminder or Leading Time Delay ("Wait for one minute and then tell me",
+        //    "Tell me when the time becomes 3:15 PM", "After two minutes, open YouTube and search for ...").
+        parseLeadingOrPureTimePlan(
+            clean = normalized,
+            rawCommand = trimmed,
+            installedApps = installedApps,
+            taskId = taskId,
+            nowMs = nowMs,
+            timeZone = timeZone,
+        )?.let { return it }
+
         // 1. Smart Action-Boundary Segmentation FIRST whenever the utterance contains multiple
-        //    distinct actions ("Open YouTube and search Hero and then open Chrome and search Hello").
+        //    distinct actions ("Open YouTube and search Hero and then open Chrome and search Hello",
+        //    or long-horizon multi-app workflows with waiting/downloading/installing/sharing/timers).
         //    Never splits phrases like "Tom and Jerry" because "Jerry" is not an action boundary.
         val clauses = splitIntoActionClauses(normalized)
         if (clauses.size >= 2) {
@@ -268,6 +311,9 @@ object StepExecutionPlanner {
             var allMatched = true
             var activeAppPkg: String? = null
             var activeAppLabel: String? = null
+            var lastArtifactKey: String? = null
+            var lastOpKind: WaitOperationKind? = null
+            var lastConditionText: String? = null
 
             for (clause in clauses) {
                 val parsed = parseSingleCommandToSteps(
@@ -275,23 +321,28 @@ object StepExecutionPlanner {
                     installedApps = installedApps,
                     inheritedAppPkg = activeAppPkg,
                     inheritedAppLabel = activeAppLabel,
+                    lastArtifactKey = lastArtifactKey,
+                    lastOperationKind = lastOpKind,
+                    lastConditionText = lastConditionText,
+                    nowMs = nowMs,
+                    timeZone = timeZone,
                 )
                 if (parsed == null || parsed.isEmpty()) {
                     allMatched = false
                     break
                 }
-                parsed.firstOrNull { !it.targetPackage.isNullOrBlank() || !it.targetAppQuery.isNullOrBlank() }?.let {
-                    if (!it.targetPackage.isNullOrBlank()) {
-                        activeAppPkg = it.targetPackage
-                    }
-                    if (!it.targetAppQuery.isNullOrBlank()) {
-                        activeAppLabel = it.targetAppQuery
-                    }
+                parsed.forEach { step ->
+                    if (!step.targetPackage.isNullOrBlank()) activeAppPkg = step.targetPackage
+                    if (!step.targetAppQuery.isNullOrBlank()) activeAppLabel = step.targetAppQuery
+                    if (!step.contextOutputKey.isNullOrBlank()) lastArtifactKey = step.contextOutputKey
+                    if (step.waitOperationKind != null) lastOpKind = step.waitOperationKind
+                    if (!step.waitConditionText.isNullOrBlank()) lastConditionText = step.waitConditionText
                 }
                 accumulated.addAll(parsed)
             }
             if (allMatched && accumulated.isNotEmpty()) {
-                val compact = deduplicateRedundantSteps(accumulated)
+                val enriched = ensureImplicitLongOperationWaits(accumulated)
+                val compact = deduplicateRedundantSteps(enriched)
                 val reindexed = reindexSteps(compact)
                 return CommandClassification.ActionPlan(
                     PlannedStepTask(
@@ -306,8 +357,13 @@ object StepExecutionPlanner {
             }
         }
 
-        // 2. Single-intent rich command (WhatsApp/SMS message, App+Search, Call, URL, Settings, Tap, Scroll)
-        val directSteps = parseSingleCommandToSteps(normalized, installedApps)
+        // 2. Single-intent rich command (WhatsApp/SMS message, App+Search, Call, URL, Settings, Tap, Scroll, Wait/Download/Install/Upload)
+        val directSteps = parseSingleCommandToSteps(
+            clean = normalized,
+            installedApps = installedApps,
+            nowMs = nowMs,
+            timeZone = timeZone,
+        )
         if (directSteps != null && directSteps.isNotEmpty()) {
             val compact = deduplicateRedundantSteps(directSteps)
             val reindexed = reindexSteps(compact)
@@ -429,15 +485,139 @@ object StepExecutionPlanner {
         return firstText to tailSteps
     }
 
+    private fun parseLeadingOrPureTimePlan(
+        clean: String,
+        rawCommand: String,
+        installedApps: List<InstalledAppInfo>,
+        taskId: String,
+        nowMs: Long,
+        timeZone: java.util.TimeZone,
+    ): CommandClassification.ActionPlan? {
+        val lower = clean.lowercase(Locale.US)
+        // Do NOT intercept combined workflows where an operation or operation-wait comes BEFORE the time wait
+        // (e.g. "Download this video, wait until it is fully downloaded, and then wait until 3:15 PM...",
+        //  "Wait until the video finishes rendering, and then tell me after another one minute.").
+        val startsWithPriorAction = Regex(
+            """^(?:download|install|upload|generate|create|open|find|search|research|record|render|monitor)\b""",
+            RegexOption.IGNORE_CASE,
+        ).containsMatchIn(lower)
+        val startsWithOperationWait = Regex(
+            """^(?:keep\s+)?wait(?:ing)?\s+(?:for|until|till)\s+(?:the\s+|this\s+)?.*?(?:download|install|upload|render|generat|process|transfer|button|appear|disappear|finish|complete)""",
+            RegexOption.IGNORE_CASE,
+        ).containsMatchIn(lower)
+        if (startsWithPriorAction || startsWithOperationWait) return null
+
+        val directive = NaturalTimeParser.parseDirective(clean, nowMs, timeZone) ?: return null
+        val steps = mutableListOf<ExecutionStep>()
+
+        val waitTitle = if (directive.mode == TimeWaitMode.ABSOLUTE_CLOCK_TIME) {
+            "Wait until ${directive.displayTimeLabel}"
+        } else {
+            "Wait ${directive.displayTimeLabel}"
+        }
+        steps.add(
+            ExecutionStep(
+                id = "s_wait_time",
+                index = 1,
+                title = waitTitle,
+                actionKind = StepActionKind.WAIT_FOR_TIME,
+                mode = StepExecutionMode.DIRECT,
+                detail = if (directive.mode == TimeWaitMode.ABSOLUTE_CLOCK_TIME) {
+                    "Scheduled via system clock for ${directive.displayTimeLabel}"
+                } else {
+                    "Timer scheduled for ${directive.displayTimeLabel}"
+                },
+                waitMs = directive.durationMs,
+                timeWaitMode = directive.mode,
+                targetEpochMs = directive.targetEpochMs,
+                textPayload = directive.reminderMessage,
+            )
+        )
+
+        if (directive.isReminderOnly) {
+            steps.add(
+                ExecutionStep(
+                    id = "s_notify_time",
+                    index = 2,
+                    title = "Notify user: ${directive.reminderMessage}",
+                    actionKind = StepActionKind.NOTIFY_USER,
+                    mode = StepExecutionMode.DIRECT,
+                    detail = directive.reminderMessage,
+                    textPayload = directive.reminderMessage,
+                )
+            )
+        } else if (directive.followUpCommand.isNotBlank()) {
+            val followClassified = classify(
+                rawInput = directive.followUpCommand,
+                installedApps = installedApps,
+                taskId = "${taskId}_follow",
+                nowMs = directive.targetEpochMs,
+                timeZone = timeZone,
+            )
+            if (followClassified is CommandClassification.ActionPlan) {
+                steps.addAll(followClassified.task.steps)
+            } else {
+                steps.add(
+                    ExecutionStep(
+                        id = "s_notify_followup",
+                        index = 2,
+                        title = directive.followUpCommand.take(48),
+                        actionKind = StepActionKind.NOTIFY_USER,
+                        mode = StepExecutionMode.DIRECT,
+                        detail = directive.followUpCommand,
+                        textPayload = directive.followUpCommand,
+                    )
+                )
+            }
+        }
+
+        val reindexed = reindexSteps(deduplicateRedundantSteps(steps))
+        return CommandClassification.ActionPlan(
+            PlannedStepTask(
+                id = taskId,
+                originalCommand = rawCommand,
+                summaryTitle = buildTaskTitle(clean, reindexed),
+                steps = reindexed,
+                targetAppPackage = reindexed.firstOrNull { !it.targetPackage.isNullOrBlank() }?.targetPackage,
+                targetAppLabel = reindexed.firstOrNull { !it.targetAppQuery.isNullOrBlank() }?.targetAppQuery,
+            )
+        )
+    }
+
     private fun parseSingleCommandToSteps(
         clean: String,
         installedApps: List<InstalledAppInfo>,
         inheritedAppPkg: String? = null,
         inheritedAppLabel: String? = null,
+        lastArtifactKey: String? = null,
+        lastOperationKind: WaitOperationKind? = null,
+        lastConditionText: String? = null,
+        nowMs: Long = System.currentTimeMillis(),
+        timeZone: java.util.TimeZone = java.util.TimeZone.getDefault(),
     ): List<ExecutionStep>? {
         val lower = clean.lowercase(Locale.US)
 
-        // A. WhatsApp / SMS messaging (English + Hinglish + Devanagari normalized)
+        // A. Direct plain-text WhatsApp / SMS messaging FIRST when no file/media/artifact keyword is present
+        val hasMediaOrFileArtifact = listOf("image", "photo", "video", "pdf", "file", "document", "link", "location", "attachment", "zip", "resume")
+            .any { lower.contains(it) }
+        if (!hasMediaOrFileArtifact) {
+            parseMessagingSteps(clean, installedApps)?.let { return it }
+        }
+
+        // 0. Intelligent Operation Waiting, Condition Waiting, Time Waiting, Notification, File Ops, Install, Generate, Share/Attach, Confirmation
+        parseLongHorizonOrWaitingClause(
+            clean = clean,
+            installedApps = installedApps,
+            inheritedAppPkg = inheritedAppPkg,
+            inheritedAppLabel = inheritedAppLabel,
+            lastArtifactKey = lastArtifactKey,
+            lastOperationKind = lastOperationKind,
+            lastConditionText = lastConditionText,
+            nowMs = nowMs,
+            timeZone = timeZone,
+        )?.let { return it }
+
+        // A2. Fallback messaging match
         parseMessagingSteps(clean, installedApps)?.let { return it }
 
         // B. Direct Phone Call ("Call Rahul", "Rahul ko call karo")
@@ -580,11 +760,16 @@ object StepExecutionPlanner {
             }
         }
 
-        // J. Direct UI Tap / Click
+        // J. Direct UI Tap / Click (resolves pronoun "it" to previously waited condition target if present!)
         val clickMatch = Regex("""^(?:please\s+)?(?:tap|click|press|select)\s+(?:on\s+)?(?:the\s+)?(.+)$""", RegexOption.IGNORE_CASE).matchEntire(clean)
             ?: Regex("""^(.+?)\s+(?:par\s+)?(?:tap|click|dabao|daba\s+do|press)\s*(?:karo|kar\s+do)?$""", RegexOption.IGNORE_CASE).matchEntire(clean)
         if (clickMatch != null) {
-            val target = clickMatch.groupValues[1].trim().trim('.', '!', '"', '\'')
+            val rawTarget = clickMatch.groupValues[1].trim().trim('.', '!', '"', '\'')
+            val target = if (rawTarget.equals("it", ignoreCase = true) && !lastConditionText.isNullOrBlank()) {
+                lastConditionText
+            } else {
+                rawTarget
+            }
             if (target.isNotEmpty() && target.length <= 60) {
                 return listOf(
                     ExecutionStep(
@@ -621,6 +806,807 @@ object StepExecutionPlanner {
         }
 
         return null
+    }
+
+    private fun parseLongHorizonOrWaitingClause(
+        clean: String,
+        installedApps: List<InstalledAppInfo>,
+        inheritedAppPkg: String?,
+        inheritedAppLabel: String?,
+        lastArtifactKey: String?,
+        lastOperationKind: WaitOperationKind?,
+        lastConditionText: String?,
+        nowMs: Long,
+        timeZone: java.util.TimeZone,
+    ): List<ExecutionStep>? {
+        val lower = clean.lowercase(Locale.US)
+
+        // 1. Wait until specific clock time or relative timer inside a multi-step chain
+        //    e.g. "wait until 3:15 PM before sending it to Rahul on WhatsApp", "tell me after another one minute"
+        val isTimeWaitClause = (
+            Regex("""^(?:wait\s+(?:for|until|till)|after(?:\s+another)?|(?:tell|remind|notify|alert|inform)\s+me\s+(?:after|in|at|when))\b""", RegexOption.IGNORE_CASE)
+                .containsMatchIn(clean)
+            ) && (
+            NaturalTimeParser.parseAbsoluteTime(clean, nowMs, timeZone) != null ||
+                NaturalTimeParser.parseRelativeDurationMs(clean) != null
+            )
+        if (isTimeWaitClause) {
+            val directive = NaturalTimeParser.parseDirective(clean, nowMs, timeZone)
+            if (directive != null) {
+                val out = mutableListOf<ExecutionStep>()
+                out.add(
+                    ExecutionStep(
+                        id = "s_wait_time",
+                        index = 1,
+                        title = if (directive.mode == TimeWaitMode.ABSOLUTE_CLOCK_TIME) {
+                            "Wait until ${directive.displayTimeLabel}"
+                        } else {
+                            "Wait ${directive.displayTimeLabel}"
+                        },
+                        actionKind = StepActionKind.WAIT_FOR_TIME,
+                        mode = StepExecutionMode.DIRECT,
+                        detail = if (directive.mode == TimeWaitMode.ABSOLUTE_CLOCK_TIME) {
+                            "Preserved target time: ${directive.displayTimeLabel}"
+                        } else {
+                            "Fresh ${directive.displayTimeLabel} timer (starts after prior step completes)"
+                        },
+                        waitMs = directive.durationMs,
+                        timeWaitMode = directive.mode,
+                        // For relative timers inside a chain, targetEpochMs = 0 so it starts ONLY when this step begins!
+                        // For absolute clock times ("wait until 3:15 PM"), preserve targetEpochMs so if download finishes after 3:15 PM we proceed immediately!
+                        targetEpochMs = if (directive.mode == TimeWaitMode.ABSOLUTE_CLOCK_TIME) directive.targetEpochMs else 0L,
+                        textPayload = directive.reminderMessage,
+                        contextInputKey = lastArtifactKey,
+                    )
+                )
+                if (directive.isReminderOnly) {
+                    out.add(
+                        ExecutionStep(
+                            id = "s_notify_time",
+                            index = 2,
+                            title = "Notify user",
+                            actionKind = StepActionKind.NOTIFY_USER,
+                            mode = StepExecutionMode.DIRECT,
+                            textPayload = directive.reminderMessage,
+                        )
+                    )
+                } else if (directive.followUpCommand.isNotBlank()) {
+                    parseSingleCommandToSteps(
+                        clean = directive.followUpCommand,
+                        installedApps = installedApps,
+                        inheritedAppPkg = inheritedAppPkg,
+                        inheritedAppLabel = inheritedAppLabel,
+                        lastArtifactKey = lastArtifactKey,
+                        lastOperationKind = lastOperationKind,
+                        nowMs = directive.targetEpochMs,
+                        timeZone = timeZone,
+                    )?.let { out.addAll(it) }
+                }
+                return out
+            }
+        }
+
+        // 2. Explicit UI Condition Wait ("keep waiting until the website displays the Download button",
+        //    "wait until loading indicator disappears", "wait until 100% is reached")
+        val disappearMatch = Regex(
+            """^(?:keep\s+)?wait(?:ing)?\s+(?:until|till|for)\s+(?:the\s+)?(.+?)\s+(?:disappears?|goes?\s+away|finishes?\s+loading|stops?\s+loading)$""",
+            RegexOption.IGNORE_CASE,
+        ).matchEntire(clean)
+        if (disappearMatch != null) {
+            val target = disappearMatch.groupValues[1].trim()
+            return listOf(
+                ExecutionStep(
+                    id = "s_wait_disappear",
+                    index = 1,
+                    title = "Wait until $target disappears",
+                    actionKind = StepActionKind.WAIT_FOR_CONDITION,
+                    mode = StepExecutionMode.ACCESSIBILITY_UI,
+                    detail = "Monitor screen using Waiting Operation Interval",
+                    waitOperationKind = WaitOperationKind.UI_CONDITION,
+                    waitDisappearText = target,
+                    targetPackage = inheritedAppPkg,
+                )
+            )
+        }
+
+        val percentWaitMatch = Regex(
+            """^(?:keep\s+)?wait(?:ing)?\s+(?:until|till)\s+(?:.*?)(\d{1,3})\s*%.*$""",
+            RegexOption.IGNORE_CASE,
+        ).matchEntire(clean)
+        if (percentWaitMatch != null) {
+            val pct = percentWaitMatch.groupValues[1].toIntOrNull()?.coerceIn(1, 100) ?: 100
+            return listOf(
+                ExecutionStep(
+                    id = "s_wait_pct",
+                    index = 1,
+                    title = "Wait until $pct% reached",
+                    actionKind = StepActionKind.WAIT_FOR_CONDITION,
+                    mode = StepExecutionMode.ACCESSIBILITY_UI,
+                    waitOperationKind = WaitOperationKind.UI_CONDITION,
+                    waitTargetPercentage = pct,
+                    targetPackage = inheritedAppPkg,
+                )
+            )
+        }
+
+        val uiAppearMatch = Regex(
+            """^(?:keep\s+)?wait(?:ing)?\s+(?:until|till)\s+(?:the\s+)?(?:(?:website|page|screen|app)\s+)?(?:displays?|shows?|has)\s+(?:the\s+)?(.+?)(?:\s+button)?(?:\s+on\s+(?:the\s+)?(?:screen|page|website|app))?$""",
+            RegexOption.IGNORE_CASE,
+        ).matchEntire(clean)
+            ?: Regex(
+                """^(?:keep\s+)?wait(?:ing)?\s+(?:until|till)\s+(?:the\s+)?(.+?)\s+(?:button\s+)?(?:appears?|is\s+visible|is\s+displayed|opens?)(?:\s+on\s+(?:the\s+)?(?:screen|page|website|app))?$""",
+                RegexOption.IGNORE_CASE,
+            ).matchEntire(clean)
+        if (uiAppearMatch != null && !lower.contains("download finishes") && !lower.contains("generation finishes") &&
+            !lower.contains("rendering finishes") && !lower.contains("installation completes") && !lower.contains("upload")
+        ) {
+            val condTarget = uiAppearMatch.groupValues[1].trim().trim('"', '\'')
+            if (condTarget.isNotEmpty()) {
+                return listOf(
+                    ExecutionStep(
+                        id = "s_wait_cond",
+                        index = 1,
+                        title = "Wait until \"$condTarget\" appears",
+                        actionKind = StepActionKind.WAIT_FOR_CONDITION,
+                        mode = StepExecutionMode.ACCESSIBILITY_UI,
+                        detail = "Monitor condition using Waiting Operation Interval",
+                        waitOperationKind = WaitOperationKind.UI_CONDITION,
+                        waitConditionText = condTarget,
+                        targetElementQuery = condTarget,
+                        targetPackage = inheritedAppPkg,
+                        contextOutputKey = "matched_ui_condition",
+                    )
+                )
+            }
+        }
+
+        // 3. Explicit Operation Completion Wait ("wait until generation finishes", "wait until the download finishes",
+        //    "monitor the download using the waiting operation interval until fully complete",
+        //    "tell me when it is ready", "notify me when the image is ready")
+        val isNotifyOnCompletion = Regex(
+            """^(?:tell\s+me|notify\s+me|inform\s+me|alert\s+me|let\s+me\s+know|confirm)\s+(?:when|once)\s+(.+)$""",
+            RegexOption.IGNORE_CASE,
+        ).matchEntire(clean)
+        if (isNotifyOnCompletion != null) {
+            val subject = isNotifyOnCompletion.groupValues[1].trim()
+            if (subject.equals("it is ready", ignoreCase = true) || subject.equals("uploaded", ignoreCase = true) ||
+                subject.equals("done", ignoreCase = true) || subject.equals("complete", ignoreCase = true) ||
+                subject.equals("completed", ignoreCase = true)
+            ) {
+                return listOf(
+                    ExecutionStep(
+                        id = "s_notify_done",
+                        index = 1,
+                        title = "Notify user on completion",
+                        actionKind = StepActionKind.NOTIFY_USER,
+                        mode = StepExecutionMode.DIRECT,
+                        textPayload = "Completed: $subject",
+                        contextInputKey = lastArtifactKey,
+                    )
+                )
+            }
+            val inferredKind = inferOperationKind(subject, lastOperationKind)
+            val outKey = preserveSpecificArtifactKey(lastArtifactKey, inferredKind)
+            return listOf(
+                ExecutionStep(
+                    id = "s_wait_op",
+                    index = 1,
+                    title = "Wait for ${inferredKind.name.lowercase(Locale.US).replace('_', ' ')}",
+                    actionKind = StepActionKind.WAIT_FOR_OPERATION,
+                    mode = StepExecutionMode.ACCESSIBILITY_UI,
+                    detail = "Monitor progress using Waiting Operation Interval & verify completion",
+                    waitOperationKind = inferredKind,
+                    textPayload = subject,
+                    targetPackage = inheritedAppPkg,
+                    contextOutputKey = outKey,
+                ),
+                ExecutionStep(
+                    id = "s_notify_done",
+                    index = 2,
+                    title = "Notify user on completion",
+                    actionKind = StepActionKind.NOTIFY_USER,
+                    mode = StepExecutionMode.DIRECT,
+                    textPayload = "Completed: $subject",
+                    contextInputKey = outKey,
+                ),
+            )
+        }
+
+        if (Regex("""^(?:(?:keep\s+)?wait(?:ing)?\s+(?:for|until|till)|monitor\s+(?:the\s+)?(?:download|upload|install|render|generation|transfer|progress))\b""", RegexOption.IGNORE_CASE).containsMatchIn(clean)) {
+            val inferredKind = inferOperationKind(clean, lastOperationKind)
+            val minFiles = if (lower.contains("all downloads") || lower.contains("all 3") || lower.contains("three")) 3 else 1
+            val outKey = preserveSpecificArtifactKey(lastArtifactKey, inferredKind)
+            return listOf(
+                ExecutionStep(
+                    id = "s_wait_op",
+                    index = 1,
+                    title = "Wait for ${inferredKind.name.lowercase(Locale.US).replace('_', ' ')}",
+                    actionKind = StepActionKind.WAIT_FOR_OPERATION,
+                    mode = StepExecutionMode.ACCESSIBILITY_UI,
+                    detail = "Monitor progress using Waiting Operation Interval & verify output",
+                    waitOperationKind = inferredKind,
+                    textPayload = clean,
+                    targetPackage = inheritedAppPkg,
+                    waitTargetPercentage = if (minFiles > 1) minFiles else null,
+                    contextOutputKey = outKey,
+                )
+            )
+        }
+
+        // 4. Consequential Confirmation Gate ("ask for my confirmation before final submission",
+        //    "ask me before publishing", "publish it after my confirmation", "complete the submission")
+        if (lower.contains("after my confirmation") || lower.contains("with my confirmation") ||
+            lower.contains("ask for my confirmation") || lower.contains("ask me before") ||
+            lower.contains("ask before") || lower.contains("confirm before") ||
+            lower.contains("complete the submission") || lower.contains("submit the form")
+        ) {
+            val actionLabel = clean
+                .replace(Regex("""^(?:ask\s+(?:me\s+)?(?:for\s+my\s+confirmation\s+)?before\s+)""", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("""\s+(?:after|with)\s+my\s+confirmation""", RegexOption.IGNORE_CASE), "")
+                .trim()
+            return listOf(
+                ExecutionStep(
+                    id = "s_confirm_gate",
+                    index = 1,
+                    title = "Confirm: ${actionLabel.ifBlank { "Final action" }}",
+                    actionKind = StepActionKind.USER_CONFIRMATION_GATE,
+                    mode = StepExecutionMode.DIRECT,
+                    detail = "Request explicit user confirmation before consequential action",
+                    textPayload = actionLabel.ifBlank { clean },
+                    requiresConfirmation = true,
+                    targetPackage = inheritedAppPkg,
+                ),
+                ExecutionStep(
+                    id = "s_exec_confirmed",
+                    index = 2,
+                    title = actionLabel.ifBlank { "Submit" },
+                    actionKind = StepActionKind.TAP_ELEMENT,
+                    mode = StepExecutionMode.ACCESSIBILITY_UI,
+                    targetElementQuery = if (lower.contains("publish") || lower.contains("post")) "Share" else "Submit",
+                    targetPackage = inheritedAppPkg,
+                    contextInputKey = lastArtifactKey,
+                ),
+            )
+        }
+
+        // 5. AI Image / Video Generation / Research / Caption / Summarization / Formatting
+        val genMatch = Regex(
+            """^(?:(?:use|ask)\s+([A-Za-z0-9\s]+?)\s+to\s+)?(generate|create|research|prepare|summarize|format|draft)\s+(.+)$""",
+            RegexOption.IGNORE_CASE,
+        ).matchEntire(clean)
+        if (genMatch != null && !lower.contains("folder")) {
+            val explicitApp = genMatch.groupValues[1].trim().takeUnless { it.equals("it", ignoreCase = true) }.orEmpty()
+            val verb = genMatch.groupValues[2].lowercase(Locale.US)
+            val topic = genMatch.groupValues[3].trim()
+            val isVideo = lower.contains("video") || lower.contains("promotional")
+            val isImage = lower.contains("image") || lower.contains("picture") || lower.contains("photo")
+            val isDoc = lower.contains("document") || lower.contains("report") || lower.contains("results into a document")
+            val isPost = lower.contains("post")
+            val isCaption = lower.contains("caption")
+
+            if (isDoc) {
+                return listOf(
+                    ExecutionStep(
+                        id = "s_create_doc",
+                        index = 1,
+                        title = "Create document: ${topic.take(36)}",
+                        actionKind = StepActionKind.FILE_OPERATION,
+                        mode = StepExecutionMode.DIRECT,
+                        fileAction = "create",
+                        fileSourcePath = "lava_research_document.docx",
+                        textPayload = topic,
+                        contextInputKey = lastArtifactKey,
+                        contextOutputKey = "created_document",
+                    )
+                )
+            }
+            if (isPost) {
+                return listOf(
+                    ExecutionStep(
+                        id = "s_prepare_post",
+                        index = 1,
+                        title = "Prepare post with image & caption",
+                        actionKind = StepActionKind.SHARE_OR_ATTACH_CONTENT,
+                        mode = StepExecutionMode.ACCESSIBILITY_UI,
+                        targetAppQuery = inheritedAppLabel ?: "Instagram",
+                        targetPackage = inheritedAppPkg ?: resolveInstalledApp("Instagram", installedApps)?.packageName,
+                        textPayload = topic,
+                        contextInputKey = lastArtifactKey ?: "generated_image",
+                        contextOutputKey = "prepared_post",
+                    )
+                )
+            }
+
+            val appName = explicitApp.ifBlank {
+                when {
+                    lower.contains("in gemini") || lower.contains("using gemini") -> "Gemini"
+                    lower.contains("in chrome") || lower.contains("using chrome") -> "Chrome"
+                    inheritedAppLabel != null -> inheritedAppLabel
+                    else -> "Gemini"
+                }
+            }
+            val resolved = resolveInstalledApp(appName, installedApps)
+            val steps = mutableListOf<ExecutionStep>()
+            if (explicitApp.isNotBlank() || lower.contains("in gemini") || lower.contains("using gemini") || lower.contains("in chrome")) {
+                steps.add(
+                    ExecutionStep(
+                        id = "s_open_gen_app",
+                        index = 1,
+                        title = "Open ${resolved?.label ?: appName}",
+                        actionKind = StepActionKind.OPEN_APP,
+                        mode = StepExecutionMode.DIRECT,
+                        targetAppQuery = resolved?.label ?: appName,
+                        targetPackage = resolved?.packageName,
+                    )
+                )
+            }
+            val opKind = when {
+                isVideo -> WaitOperationKind.VIDEO_RENDERING
+                isImage -> WaitOperationKind.AI_IMAGE_GENERATION
+                else -> WaitOperationKind.CLOUD_PROCESSING
+            }
+            val outputKey = when {
+                isVideo -> "rendered_video"
+                isImage -> "generated_image"
+                isCaption -> "prepared_caption"
+                else -> "research_notes"
+            }
+            steps.add(
+                ExecutionStep(
+                    id = "s_gen_prompt",
+                    index = steps.size + 1,
+                    title = "${verb.replaceFirstChar { it.uppercase() }} ${topic.take(36)}",
+                    actionKind = StepActionKind.TYPE_TEXT,
+                    mode = StepExecutionMode.ACCESSIBILITY_UI,
+                    targetAppQuery = resolved?.label ?: appName,
+                    targetPackage = resolved?.packageName ?: inheritedAppPkg,
+                    textPayload = "$verb $topic",
+                    waitOperationKind = opKind,
+                    contextOutputKey = outputKey,
+                )
+            )
+            return steps
+        }
+
+        // 6. Download file / APK / PDF / video / image / multiple documents
+        if (Regex("""^(?:please\s+)?download\b""", RegexOption.IGNORE_CASE).containsMatchIn(clean)) {
+            val isApk = lower.contains("apk")
+            val isMultiple = lower.contains("three") || lower.contains("multiple") || lower.contains("documents") ||
+                Regex("""\b[2-9]\s+files?\b""").containsMatchIn(lower)
+            val isLarge = lower.contains("large")
+            val opKind = when {
+                isApk -> WaitOperationKind.APK_DOWNLOAD
+                isLarge -> WaitOperationKind.FILE_DOWNLOAD
+                else -> WaitOperationKind.FILE_DOWNLOAD
+            }
+            val hint = when {
+                isApk -> ".apk"
+                lower.contains("pdf") || lastArtifactKey == "downloaded_pdf" -> ".pdf"
+                lower.contains("video") -> ".mp4"
+                lower.contains("image") || lower.contains("photo") -> ".png"
+                else -> ""
+            }
+            val outputKey = when {
+                isApk -> "downloaded_apk"
+                lower.contains("pdf") || lastArtifactKey == "downloaded_pdf" -> "downloaded_pdf"
+                lower.contains("video") -> "downloaded_video"
+                lower.contains("image") -> "generated_image"
+                else -> "latest_download"
+            }
+            return listOf(
+                ExecutionStep(
+                    id = "s_start_download",
+                    index = 1,
+                    title = clean.replaceFirstChar { it.uppercase() }.take(44),
+                    actionKind = StepActionKind.TAP_ELEMENT,
+                    mode = StepExecutionMode.ACCESSIBILITY_UI,
+                    targetElementQuery = "Download",
+                    targetPackage = inheritedAppPkg,
+                    textPayload = hint,
+                    waitOperationKind = opKind,
+                    waitTargetPercentage = if (isMultiple) 3 else null,
+                    contextOutputKey = outputKey,
+                )
+            )
+        }
+
+        // 7. Install APK / Play Store App
+        if (Regex("""^(?:please\s+)?install\b""", RegexOption.IGNORE_CASE).containsMatchIn(clean)) {
+            val isApk = lower.contains("apk") || lastArtifactKey == "downloaded_apk"
+            val targetName = clean.replace(Regex("""^(?:please\s+)?install\s+(?:this\s+|the\s+)?""", RegexOption.IGNORE_CASE), "").trim()
+            return listOf(
+                ExecutionStep(
+                    id = "s_install",
+                    index = 1,
+                    title = if (isApk) "Install downloaded APK" else "Install $targetName",
+                    actionKind = StepActionKind.INSTALL_APK,
+                    mode = StepExecutionMode.ACCESSIBILITY_UI,
+                    detail = "Launch installation & handle authorized install prompts",
+                    targetElementQuery = "Install",
+                    targetAppQuery = targetName.takeIf { !isApk && it.isNotBlank() },
+                    targetPackage = inheritedAppPkg,
+                    waitOperationKind = WaitOperationKind.APP_INSTALLATION,
+                    contextInputKey = if (isApk) "downloaded_apk" else lastArtifactKey,
+                    contextOutputKey = "installed_package",
+                )
+            )
+        }
+
+        // 8. Upload file / ZIP / document to Drive or website
+        if (Regex("""^(?:please\s+)?upload\b""", RegexOption.IGNORE_CASE).containsMatchIn(clean)) {
+            val toDrive = lower.contains("drive")
+            val driveApp = if (toDrive) resolveInstalledApp("Google Drive", installedApps) else null
+            val steps = mutableListOf<ExecutionStep>()
+            if (toDrive && inheritedAppPkg != driveApp?.packageName) {
+                steps.add(
+                    ExecutionStep(
+                        id = "s_open_drive_upload",
+                        index = 1,
+                        title = "Open Google Drive",
+                        actionKind = StepActionKind.OPEN_APP,
+                        mode = StepExecutionMode.DIRECT,
+                        targetAppQuery = driveApp?.label ?: "Google Drive",
+                        targetPackage = driveApp?.packageName ?: "com.google.android.apps.docs",
+                    )
+                )
+            }
+            val inputKey = when {
+                lower.contains("zip") -> "zip_archive"
+                lower.contains("document") -> "created_document"
+                else -> lastArtifactKey ?: "latest_download"
+            }
+            steps.add(
+                ExecutionStep(
+                    id = "s_upload_file",
+                    index = steps.size + 1,
+                    title = clean.replaceFirstChar { it.uppercase() }.take(44),
+                    actionKind = StepActionKind.SHARE_OR_ATTACH_CONTENT,
+                    mode = StepExecutionMode.ACCESSIBILITY_UI,
+                    detail = "Attach/upload verified file",
+                    targetAppQuery = driveApp?.label ?: inheritedAppLabel,
+                    targetPackage = driveApp?.packageName ?: inheritedAppPkg,
+                    targetElementQuery = "Upload",
+                    waitOperationKind = WaitOperationKind.FILE_UPLOAD,
+                    contextInputKey = inputKey,
+                    contextOutputKey = "uploaded_file",
+                )
+            )
+            return steps
+        }
+
+        // 9. File Management Operations (create folder, move, compress/zip, save, verify)
+        if (Regex("""^(?:create|make)\s+(?:a\s+)?folder\b""", RegexOption.IGNORE_CASE).containsMatchIn(clean)) {
+            val folderName = clean
+                .replace(Regex("""^(?:create|make)\s+(?:a\s+)?folder\s*(?:named|called)?\s*""", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("""\s+in\s+(?:files|storage|downloads|my\s+files)\s*$""", RegexOption.IGNORE_CASE), "")
+                .trim().ifBlank { "Lava_Organized" }
+            return listOf(
+                ExecutionStep(
+                    id = "s_mkdir",
+                    index = 1,
+                    title = "Create folder \"$folderName\"",
+                    actionKind = StepActionKind.FILE_OPERATION,
+                    mode = StepExecutionMode.DIRECT,
+                    fileAction = "create_folder",
+                    fileSourcePath = folderName,
+                    contextOutputKey = "organized_folder",
+                )
+            )
+        }
+        if (Regex("""^move\s+.+\s+into\b""", RegexOption.IGNORE_CASE).containsMatchIn(clean)) {
+            return listOf(
+                ExecutionStep(
+                    id = "s_move_files",
+                    index = 1,
+                    title = "Move downloaded files into folder",
+                    actionKind = StepActionKind.FILE_OPERATION,
+                    mode = StepExecutionMode.DIRECT,
+                    fileAction = "move",
+                    fileSourcePath = lastArtifactKey ?: "latest_download",
+                    fileTargetPath = "organized_folder",
+                    contextInputKey = lastArtifactKey,
+                    contextOutputKey = "organized_folder",
+                )
+            )
+        }
+        if (Regex("""^(?:compress|zip)\b""", RegexOption.IGNORE_CASE).containsMatchIn(clean)) {
+            return listOf(
+                ExecutionStep(
+                    id = "s_zip_folder",
+                    index = 1,
+                    title = "Compress folder into ZIP archive",
+                    actionKind = StepActionKind.FILE_OPERATION,
+                    mode = StepExecutionMode.DIRECT,
+                    fileAction = "zip",
+                    fileSourcePath = "organized_folder",
+                    fileTargetPath = "organized_documents.zip",
+                    contextInputKey = "organized_folder",
+                    contextOutputKey = "zip_archive",
+                )
+            )
+        }
+        if (Regex("""^verify\b""", RegexOption.IGNORE_CASE).containsMatchIn(clean)) {
+            val key = when {
+                lower.contains("drive") || lower.contains("available in drive") -> "uploaded_file"
+                lower.contains("all files") || lower.contains("moved") -> "organized_folder"
+                else -> lastArtifactKey ?: "latest_download"
+            }
+            return listOf(
+                ExecutionStep(
+                    id = "s_verify_file",
+                    index = 1,
+                    title = clean.replaceFirstChar { it.uppercase() }.take(44),
+                    actionKind = StepActionKind.FILE_OPERATION,
+                    mode = StepExecutionMode.DIRECT,
+                    fileAction = "verify",
+                    fileSourcePath = key,
+                    contextInputKey = key,
+                    contextOutputKey = key,
+                )
+            )
+        }
+        if (Regex("""^(?:save|organize)\b""", RegexOption.IGNORE_CASE).containsMatchIn(clean)) {
+            val isEditedImage = lower.contains("edited") || lower.contains("photo") ||
+                (lower.contains("image") && lastArtifactKey == "original_photo") ||
+                (lower == "save it" && lastArtifactKey == "original_photo")
+            val isGeneratedImageSave = lower == "save it" && lastArtifactKey == "generated_image"
+            val isDocSave = lower.contains("document") || lower.contains("as a doc") ||
+                lastArtifactKey == "created_document" || lastArtifactKey == "research_notes"
+            val outKey = when {
+                isEditedImage -> "edited_image"
+                isGeneratedImageSave -> "generated_image"
+                else -> "created_document"
+            }
+            return listOf(
+                ExecutionStep(
+                    id = "s_save_output",
+                    index = 1,
+                    title = clean.replaceFirstChar { it.uppercase() }.take(44),
+                    actionKind = if (isEditedImage || isGeneratedImageSave) StepActionKind.TAP_ELEMENT else StepActionKind.FILE_OPERATION,
+                    mode = if (isEditedImage || isGeneratedImageSave) StepExecutionMode.ACCESSIBILITY_UI else StepExecutionMode.DIRECT,
+                    targetElementQuery = if (isEditedImage || isGeneratedImageSave) "Save" else null,
+                    fileAction = if (isEditedImage || isGeneratedImageSave) null else if (isDocSave) "create" else "save",
+                    fileSourcePath = if (isEditedImage || isGeneratedImageSave) null else "lava_document.docx",
+                    targetPackage = inheritedAppPkg,
+                    contextInputKey = lastArtifactKey,
+                    contextOutputKey = outKey,
+                )
+            )
+        }
+
+        // 10. Share / Obtain sharing link / Copy link / Attach / Email / Send artifact via WhatsApp or Email
+        if (Regex("""^(?:obtain|copy|get|share)\s+.*(?:(?:share|sharing)\s+link|location\s+link|location)""", RegexOption.IGNORE_CASE)
+                .containsMatchIn(clean) && !lower.contains("whatsapp") && !lower.contains(" to ")
+        ) {
+            val isLocation = lower.contains("location") || inheritedAppPkg == "com.google.android.apps.maps"
+            return listOf(
+                ExecutionStep(
+                    id = "s_get_share_link",
+                    index = 1,
+                    title = if (isLocation) "Share location link" else "Copy sharing link",
+                    actionKind = StepActionKind.SHARE_OR_ATTACH_CONTENT,
+                    mode = StepExecutionMode.ACCESSIBILITY_UI,
+                    targetElementQuery = "Share",
+                    targetPackage = inheritedAppPkg,
+                    contextOutputKey = if (isLocation) "maps_location_link" else "shared_link",
+                )
+            )
+        }
+        if (Regex("""^(?:share|attach|send|email|compose\s+(?:a\s+)?(?:new\s+)?email)\b""", RegexOption.IGNORE_CASE).containsMatchIn(clean) &&
+            (lower.contains("image") || lower.contains("photo") || lower.contains("video") || lower.contains("pdf") ||
+                lower.contains("file") || lower.contains("document") || lower.contains("link") || lower.contains("location") ||
+                lower.contains("email") || lower.contains("gmail") || lower.contains("attachment") || lower.contains("attached") ||
+                lower.contains(" it") || lower.contains("summary"))
+        ) {
+            val isEmail = lower.contains("email") || lower.contains("gmail")
+            val isWhatsApp = lower.contains("whatsapp") || (!isEmail && inheritedAppLabel.equals("WhatsApp", ignoreCase = true))
+            val targetApp = when {
+                isEmail -> resolveInstalledApp("Gmail", installedApps) ?: InstalledAppInfo("Gmail", "com.google.android.gm")
+                isWhatsApp -> resolveInstalledApp("WhatsApp", installedApps) ?: InstalledAppInfo("WhatsApp", "com.whatsapp")
+                else -> inheritedAppPkg?.let { InstalledAppInfo(inheritedAppLabel ?: it, it) }
+            }
+            val recipient = extractRecipientFromShareClause(clean)
+            val inputKey = when {
+                lower.contains("edited") -> "edited_image"
+                lower.contains("image") || lower.contains("photo") -> "generated_image"
+                lower.contains("video") -> "downloaded_video"
+                lower.contains("pdf") -> "downloaded_pdf"
+                lower.contains("document") -> "created_document"
+                lower.contains("link") -> if (lastArtifactKey == "maps_location_link") "maps_location_link" else "shared_link"
+                lower.contains("location") -> "maps_location_link"
+                else -> lastArtifactKey ?: "latest_download"
+            }
+            return listOf(
+                ExecutionStep(
+                    id = "s_share_attach",
+                    index = 1,
+                    title = clean.replaceFirstChar { it.uppercase() }.take(48),
+                    actionKind = StepActionKind.SHARE_OR_ATTACH_CONTENT,
+                    mode = StepExecutionMode.ACCESSIBILITY_UI,
+                    detail = "Deliver verified artifact ($inputKey)",
+                    targetAppQuery = targetApp?.label,
+                    targetPackage = targetApp?.packageName,
+                    recipient = recipient,
+                    textPayload = clean,
+                    contextInputKey = inputKey,
+                    contextOutputKey = if (lower.contains("attach")) inputKey else "delivered_artifact",
+                )
+            )
+        }
+
+        // 11. Generic UI workflow actions (open installed app, open details/top video, go to website, edit, copy/paste, fill out, onboarding, find/locate)
+        if (Regex(
+                """^(?:find|locate|collect|apply|edit|crop|paste|copy|fill\s+(?:in|out)|log\s*in|complete\s+.*(?:setup|onboarding)|open\s+(?:the\s+)?(?:installed\s+app|top\s+|its\s+|it\b|notes\s+or\s+google\s+docs)|go\s+to\s+(?:the\s+)?.*(?:website|page|site|link))\b""",
+                RegexOption.IGNORE_CASE,
+            ).containsMatchIn(clean)
+        ) {
+            val isOpenInstalled = lower.contains("installed app") || lower == "open it"
+            val isPlayStore = lower.contains("play store")
+            val isDrive = lower.contains("drive")
+            val isMaps = lower.contains("maps")
+            val isYouTube = lower.contains("youtube")
+            val isContact = lower.contains("contact")
+            val isPhoto = lower.contains("photo") || lower.contains("gallery")
+            val isPdf = lower.contains(".pdf") || lower.contains(" pdf")
+            val isEdit = lower.startsWith("edit") || lower.startsWith("crop") || lower.contains("brightness")
+
+            if (isOpenInstalled && (lastArtifactKey == "installed_package" || lastOperationKind == WaitOperationKind.APP_INSTALLATION)) {
+                return listOf(
+                    ExecutionStep(
+                        id = "s_open_installed",
+                        index = 1,
+                        title = "Open installed application",
+                        actionKind = StepActionKind.OPEN_APP,
+                        mode = StepExecutionMode.DIRECT,
+                        detail = "Launch verified installed package",
+                        contextInputKey = "installed_package",
+                    )
+                )
+            }
+            val inferredApp = when {
+                isDrive -> resolveInstalledApp("Google Drive", installedApps) ?: InstalledAppInfo("Google Drive", "com.google.android.apps.docs")
+                isMaps -> resolveInstalledApp("Google Maps", installedApps) ?: InstalledAppInfo("Google Maps", "com.google.android.apps.maps")
+                isYouTube -> resolveInstalledApp("YouTube", installedApps) ?: InstalledAppInfo("YouTube", "com.google.android.youtube")
+                isPlayStore -> resolveInstalledApp("Play Store", installedApps) ?: InstalledAppInfo("Play Store", "com.android.vending")
+                isPhoto -> resolveInstalledApp("Gallery", installedApps) ?: InstalledAppInfo("Gallery", "com.google.android.apps.photos")
+                else -> inheritedAppPkg?.let { InstalledAppInfo(inheritedAppLabel ?: it, it) }
+            }
+            val steps = mutableListOf<ExecutionStep>()
+            if (inferredApp != null && inferredApp.packageName != inheritedAppPkg) {
+                steps.add(
+                    ExecutionStep(
+                        id = "s_open_ctx_app",
+                        index = 1,
+                        title = "Open ${inferredApp.label}",
+                        actionKind = StepActionKind.OPEN_APP,
+                        mode = StepExecutionMode.DIRECT,
+                        targetAppQuery = inferredApp.label,
+                        targetPackage = inferredApp.packageName,
+                    )
+                )
+            }
+            steps.add(
+                ExecutionStep(
+                    id = "s_ctx_action",
+                    index = steps.size + 1,
+                    title = clean.replaceFirstChar { it.uppercase() }.take(48),
+                    actionKind = if (isContact) StepActionKind.SEARCH_AND_OPEN_CHAT else StepActionKind.TAP_ELEMENT,
+                    mode = StepExecutionMode.ACCESSIBILITY_UI,
+                    targetAppQuery = inferredApp?.label ?: inheritedAppLabel,
+                    targetPackage = inferredApp?.packageName ?: inheritedAppPkg,
+                    targetElementQuery = clean,
+                    recipient = if (isContact) clean else null,
+                    textPayload = clean,
+                    contextInputKey = lastArtifactKey,
+                    contextOutputKey = when {
+                        isEdit -> "edited_image"
+                        isPhoto -> "original_photo"
+                        isPdf -> "downloaded_pdf"
+                        lower.contains("apk") -> "apk_listing"
+                        lower.contains("place") || isMaps -> "maps_location_link"
+                        lower.contains("video") && isYouTube -> "youtube_video"
+                        else -> lastArtifactKey
+                    },
+                )
+            )
+            return steps
+        }
+
+        // 12. Pure notification clause inside a chain ("tell me", "notify me")
+        if (lower in setOf("tell me", "notify me", "inform me", "alert me", "let me know", "batao", "bata dena")) {
+            return listOf(
+                ExecutionStep(
+                    id = "s_notify_user",
+                    index = 1,
+                    title = "Notify user",
+                    actionKind = StepActionKind.NOTIFY_USER,
+                    mode = StepExecutionMode.DIRECT,
+                    textPayload = "Task notification ready.",
+                    contextInputKey = lastArtifactKey,
+                )
+            )
+        }
+
+        return null
+    }
+
+    private fun extractRecipientFromShareClause(clean: String): String? {
+        val m = Regex(
+            """\bto\s+([A-Za-z][A-Za-z0-9\s]{1,28}?)(?:\s+(?:on|in|via|using|with)\b|$)""",
+            RegexOption.IGNORE_CASE,
+        ).find(clean) ?: return null
+        return m.groupValues[1].trim().trimEnd('.', ',').takeIf { it.isNotBlank() }
+    }
+
+    private fun preserveSpecificArtifactKey(lastArtifactKey: String?, kind: WaitOperationKind): String {
+        if (kind == WaitOperationKind.FILE_DOWNLOAD && lastArtifactKey in setOf("downloaded_pdf", "downloaded_video", "downloaded_apk")) {
+            return lastArtifactKey!!
+        }
+        return artifactKeyForOperation(kind)
+    }
+
+    private fun ensureImplicitLongOperationWaits(steps: List<ExecutionStep>): List<ExecutionStep> {
+        val out = ArrayList<ExecutionStep>(steps.size + 2)
+        for (i in steps.indices) {
+            val cur = steps[i]
+            out.add(cur)
+            val next = steps.getOrNull(i + 1)
+            val nextIsMatchingWait = next != null &&
+                next.actionKind == StepActionKind.WAIT_FOR_OPERATION &&
+                next.waitOperationKind == cur.waitOperationKind
+            if (!nextIsMatchingWait && cur.actionKind != StepActionKind.WAIT_FOR_OPERATION) {
+                when (cur.waitOperationKind) {
+                    WaitOperationKind.AI_IMAGE_GENERATION,
+                    WaitOperationKind.FILE_UPLOAD -> {
+                        val opKind = cur.waitOperationKind
+                        out.add(
+                            ExecutionStep(
+                                id = "s_auto_wait_${i}_${opKind.name.lowercase(Locale.US)}",
+                                index = out.size + 1,
+                                title = "Wait for ${opKind.name.lowercase(Locale.US).replace('_', ' ')}",
+                                actionKind = StepActionKind.WAIT_FOR_OPERATION,
+                                mode = StepExecutionMode.ACCESSIBILITY_UI,
+                                detail = "Monitor using Waiting Operation Interval & verify output",
+                                waitOperationKind = opKind,
+                                targetPackage = cur.targetPackage,
+                                contextOutputKey = cur.contextOutputKey ?: artifactKeyForOperation(opKind),
+                            )
+                        )
+                    }
+                    else -> Unit
+                }
+            }
+        }
+        return out
+    }
+
+    private fun inferOperationKind(text: String, previousKind: WaitOperationKind?): WaitOperationKind {
+        val low = text.lowercase(Locale.US)
+        return when {
+            low.contains("install") -> WaitOperationKind.APP_INSTALLATION
+            low.contains("apk") -> WaitOperationKind.APK_DOWNLOAD
+            low.contains("upload") -> WaitOperationKind.FILE_UPLOAD
+            low.contains("render") -> WaitOperationKind.VIDEO_RENDERING
+            low.contains("video") && (low.contains("generat") || low.contains("creat") || low.contains("ready")) -> WaitOperationKind.AI_VIDEO_GENERATION
+            low.contains("image") && (low.contains("generat") || low.contains("creat") || low.contains("ready")) -> WaitOperationKind.AI_IMAGE_GENERATION
+            low.contains("download") -> if (previousKind == WaitOperationKind.APK_DOWNLOAD) WaitOperationKind.APK_DOWNLOAD else WaitOperationKind.FILE_DOWNLOAD
+            low.contains("transfer") -> WaitOperationKind.LARGE_FILE_TRANSFER
+            low.contains("document") && low.contains("generat") -> WaitOperationKind.DOCUMENT_GENERATION
+            low.contains("research") || low.contains("cloud") -> WaitOperationKind.CLOUD_PROCESSING
+            low.contains("data") && low.contains("process") -> WaitOperationKind.DATA_PROCESSING
+            low.contains("generat") -> previousKind ?: WaitOperationKind.AI_IMAGE_GENERATION
+            else -> previousKind ?: WaitOperationKind.CLOUD_PROCESSING
+        }
+    }
+
+    private fun artifactKeyForOperation(kind: WaitOperationKind): String = when (kind) {
+        WaitOperationKind.AI_IMAGE_GENERATION -> "generated_image"
+        WaitOperationKind.AI_VIDEO_GENERATION, WaitOperationKind.VIDEO_RENDERING -> "rendered_video"
+        WaitOperationKind.APK_DOWNLOAD -> "downloaded_apk"
+        WaitOperationKind.APP_INSTALLATION -> "installed_package"
+        WaitOperationKind.FILE_UPLOAD -> "uploaded_file"
+        WaitOperationKind.DOCUMENT_GENERATION -> "created_document"
+        else -> "latest_download"
     }
 
     private fun parseMessagingSteps(clean: String, installedApps: List<InstalledAppInfo>): List<ExecutionStep>? {
@@ -836,7 +1822,21 @@ object StepExecutionPlanner {
             }
         }
 
-        // English: "Search <Query> on/in <App>"
+        // English: "Search <App> for <Query>" (e.g. "Search Chrome for trending AI news")
+        val enSearchAppFor = Regex(
+            """^(?:please\s+)?(?:search|find)\s+(chrome|youtube|play\s+store|google\s+maps|maps|google\s+drive|drive|gmail|instagram|spotify)\s+for\s+(.+)$""",
+            RegexOption.IGNORE_CASE,
+        ).matchEntire(clean)
+        if (enSearchAppFor != null) {
+            val app = cleanAppNameQuery(enSearchAppFor.groupValues[1])
+            val query = enSearchAppFor.groupValues[2].trim().trimEnd('.', '!')
+            if (!containsTrailingActionBoundary(query)) {
+                return buildSearchActionSteps(app, resolveInstalledApp(app, installedApps), query, includeOpenAppStep = true)
+            }
+        }
+
+        // English: "Search <Query> on/in <App>" — ONLY when <App> actually resolves to a real app
+        // (prevents queries like "search for a tutorial video on Android Jetpack Compose" from misparsing the topic as an app name!)
         val enAppSearch = Regex(
             """^(?:please\s+)?(?:search|find)\s+(?:for\s+)?(.+?)\s+(?:on|in)\s+([A-Za-z0-9\s]{2,32})$""",
             RegexOption.IGNORE_CASE,
@@ -844,8 +1844,9 @@ object StepExecutionPlanner {
         if (enAppSearch != null) {
             val query = enAppSearch.groupValues[1].trim()
             val app = cleanAppNameQuery(enAppSearch.groupValues[2])
-            if (!containsTrailingActionBoundary(query)) {
-                return buildSearchActionSteps(app, resolveInstalledApp(app, installedApps), query, includeOpenAppStep = true)
+            val resolved = resolveInstalledApp(app, installedApps)
+            if (resolved != null && !containsTrailingActionBoundary(query)) {
+                return buildSearchActionSteps(app, resolved, query, includeOpenAppStep = true)
             }
         }
 
@@ -955,7 +1956,7 @@ object StepExecutionPlanner {
     private val softConjunctionRegex = Regex("""\s+\b(?:and|aur)\b\s+""", RegexOption.IGNORE_CASE)
 
     private val leadingActionTriggerRegex = Regex(
-        """^(?:(?:please|now|ab|pehle|first|next|then|than|afterwards?|usme|isme|usmein|ismein|there)\s+)*(?:open|launch|start|go\s+to|switch\s+to|search|find|tap|click|press|select|type|enter|write|scroll|send|message|msg|text|call|dial|go\s+back|go\s+home|press\s+back|press\s+home|close|band)\b""",
+        """^(?:(?:please|now|ab|pehle|first|next|then|than|afterwards?|also|usme|isme|usmein|ismein|there)\s+)*(?:open|launch|start|go\s+to|switch\s+to|search|find|locate|tap|click|press|select|type|enter|write|scroll|send|message|msg|text|call|dial|go\s+back|go\s+home|press\s+back|press\s+home|close|band|wait|keep\s+waiting|monitor|download|install|upload|generate|create|research|prepare|organize|save|edit|crop|apply|share|attach|obtain|copy|paste|move|compress|zip|verify|publish|submit|confirm|ask|summarize|format|draft|compose|email|fill|log\s*in|tell\s+me|notify\s+me|remind\s+me|inform\s+me|alert\s+me|let\s+me\s+know|collect|complete)\b""",
         RegexOption.IGNORE_CASE,
     )
 
@@ -965,7 +1966,7 @@ object StepExecutionPlanner {
     )
 
     private val leadingClauseFillerRegex = Regex(
-        """^(?:pehle|first|next|now|ab|then|than|afterwards?|please|plz)\s+""",
+        """^(?:pehle|first|next|now|ab|then|than|afterwards?|also|and|aur|please|plz)\s+""",
         RegexOption.IGNORE_CASE,
     )
 
@@ -1139,6 +2140,9 @@ object StepExecutionPlanner {
             "open ", "launch ", "kholo", "khol ke", "kholkar", "search", "message", "msg",
             "whatsapp", "call ", "dial ", "tap ", "click ", "scroll ", "type ", "notification panel",
             "quick setting", "go back", "go home",
+            "wait ", "waiting ", "remind me", "notify me", "tell me after", "tell me when",
+            "after ", "download", "install", "upload", "generate", "compress", "zip ", "attach",
+            "share ", "create a folder", "move ", "verify ", "submit", "publish",
         )
         return cues.any { lower.contains(it) }
     }

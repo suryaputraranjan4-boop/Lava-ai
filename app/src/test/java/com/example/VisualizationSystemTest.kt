@@ -292,10 +292,10 @@ class VisualizationSystemTest {
 
     @Test
     fun visualizationEngine_usesStableNonRetiredFreeTierModels() {
-        assertEquals("gemini-3.8-flash", LavaVisualExplanationEngine.VISUALIZATION_MODEL_ID)
-        assertEquals("models/gemini-3.8-flash", LavaVisualExplanationEngine.VISUALIZATION_MODEL_PATH)
+        assertEquals("gemini-3.5-flash-lite", LavaVisualExplanationEngine.VISUALIZATION_MODEL_ID)
+        assertEquals("models/gemini-3.5-flash-lite", LavaVisualExplanationEngine.VISUALIZATION_MODEL_PATH)
         val pool = LavaVisualExplanationEngine.STABLE_FREE_TIER_MODELS
-        assertEquals(listOf("gemini-3.8-flash", "gemini-4-hydrogen", "gemini-3.5-flash-lite"), pool)
+        assertEquals(listOf("gemini-3.5-flash-lite", "gemini-4-hydrogen", "gemini-3.8-flash"), pool)
         assertTrue(pool.none { it.contains("preview", ignoreCase = true) })
         assertTrue(pool.none { it.startsWith("gemini-2.") })
         assertEquals(24_000L, LavaVisualExplanationEngine.parseRetryDelayMs("""{"error":{"details":[{"retryDelay":"24s"}]}}"""))

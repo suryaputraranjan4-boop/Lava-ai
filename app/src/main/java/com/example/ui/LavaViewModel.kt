@@ -99,6 +99,8 @@ class LavaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setScreenIntervalMs(intervalMs: Long) = controller.setScreenIntervalMs(intervalMs)
 
+    fun setWaitingOperationIntervalMs(intervalMs: Long) = controller.setWaitingOperationIntervalMs(intervalMs)
+
     fun setVoiceRepliesEnabled(enabled: Boolean) = controller.setVoiceRepliesEnabled(enabled)
 
     fun setSelectedVoiceName(voiceName: String) = controller.setSelectedVoiceName(voiceName)

@@ -29,6 +29,7 @@ class LavaPreferencesRepository(private val context: Context) {
         val CONTINUOUS_LISTENING = booleanPreferencesKey("continuous_listening")
         val CONTINUOUS_SCREEN_OBSERVE = booleanPreferencesKey("continuous_screen_observe")
         val SCREEN_INTERVAL_MS = longPreferencesKey("screen_interval_ms")
+        val WAITING_OPERATION_INTERVAL_MS = longPreferencesKey("waiting_operation_interval_ms")
         val VOICE_REPLIES_ENABLED = booleanPreferencesKey("voice_replies_enabled")
         val ONBOARDING_COMPLETED = booleanPreferencesKey("onboarding_completed")
         val CUSTOM_GEMINI_API_KEY = stringPreferencesKey("custom_gemini_api_key")
@@ -56,6 +57,8 @@ class LavaPreferencesRepository(private val context: Context) {
                 continuousListening = prefs[Keys.CONTINUOUS_LISTENING] ?: true,
                 continuousScreenObserve = prefs[Keys.CONTINUOUS_SCREEN_OBSERVE] ?: false,
                 screenIntervalMs = (prefs[Keys.SCREEN_INTERVAL_MS] ?: 2000L).coerceIn(1000L, 5000L),
+                waitingOperationIntervalMs = (prefs[Keys.WAITING_OPERATION_INTERVAL_MS] ?: DEFAULT_WAITING_INTERVAL_MS)
+                    .coerceIn(MIN_WAITING_INTERVAL_MS, MAX_WAITING_INTERVAL_MS),
                 voiceRepliesEnabled = prefs[Keys.VOICE_REPLIES_ENABLED] ?: true,
                 onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: false,
                 customGeminiApiKey = prefs[Keys.CUSTOM_GEMINI_API_KEY].orEmpty(),
@@ -85,6 +88,12 @@ class LavaPreferencesRepository(private val context: Context) {
 
     suspend fun setScreenIntervalMs(intervalMs: Long) {
         context.lavaDataStore.edit { it[Keys.SCREEN_INTERVAL_MS] = intervalMs.coerceIn(1000L, 5000L) }
+    }
+
+    suspend fun setWaitingOperationIntervalMs(intervalMs: Long) {
+        context.lavaDataStore.edit {
+            it[Keys.WAITING_OPERATION_INTERVAL_MS] = intervalMs.coerceIn(MIN_WAITING_INTERVAL_MS, MAX_WAITING_INTERVAL_MS)
+        }
     }
 
     suspend fun setVoiceRepliesEnabled(enabled: Boolean) {
@@ -128,5 +137,11 @@ class LavaPreferencesRepository(private val context: Context) {
         context.lavaDataStore.edit { prefs ->
             prefs[Keys.GRANTED_STORAGE_TREE_URIS] = uris
         }
+    }
+
+    companion object {
+        const val DEFAULT_WAITING_INTERVAL_MS = 5000L
+        const val MIN_WAITING_INTERVAL_MS = 2000L
+        const val MAX_WAITING_INTERVAL_MS = 30000L
     }
 }

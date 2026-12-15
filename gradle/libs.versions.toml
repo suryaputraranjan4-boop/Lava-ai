@@ -43,6 +43,7 @@ googleid = "1.1.1"
 playServicesAuth = "21.3.0"
 documentfile = "1.0.1"
 opencv = "4.10.0"
+mlkitTextRecognition = "16.0.1"
 
 
 [libraries]
@@ -100,6 +101,7 @@ googleid = { group = "com.google.android.libraries.identity.googleid", name = "g
 play-services-auth = { group = "com.google.android.gms", name = "play-services-auth", version.ref = "playServicesAuth" }
 androidx-documentfile = { group = "androidx.documentfile", name = "documentfile", version.ref = "documentfile" }
 opencv = { group = "org.opencv", name = "opencv", version.ref = "opencv" }
+mlkit-text-recognition = { group = "com.google.mlkit", name = "text-recognition", version.ref = "mlkitTextRecognition" }
 
 
 [plugins]

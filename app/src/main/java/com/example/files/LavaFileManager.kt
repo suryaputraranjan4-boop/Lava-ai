@@ -75,10 +75,12 @@ class LavaFileManager(
             "move" -> moveFile(pathOrQuery, targetPath)
             "delete", "remove" -> deleteEntry(pathOrQuery)
             "create_folder", "mkdir", "new_folder" -> createFolder(pathOrQuery)
+            "zip", "compress", "archive" -> compressFolderToZip(pathOrQuery, targetPath)
+            "verify", "verify_file" -> verifyFileIntegrity(pathOrQuery)
             "status", "roots" -> listGrantedRoots()
             else -> FileOpResult(
                 false,
-                "Unsupported file action '$action'. Supported: list, search, open, read, inspect, create, edit, rename, copy, move, delete, create_folder, roots.",
+                "Unsupported file action '$action'. Supported: list, search, open, read, inspect, create, edit, rename, copy, move, delete, create_folder, zip, verify, roots.",
             )
         }
     }
@@ -400,6 +402,182 @@ class LavaFileManager(
             FileOpResult(true, "Folder '${dir.name}' is ready.")
         } else {
             FileOpResult(false, "Failed to create folder '$sanitized'.")
+        }
+    }
+
+    /**
+     * Verifies that a file exists, is non-empty, and is not a partial temporary download.
+     */
+    private fun verifyFileIntegrity(pathOrName: String): FileOpResult {
+        val doc = resolveExistingEntry(pathOrName)
+            ?: return FileOpResult(false, "File '$pathOrName' was not found for verification.")
+        if (doc.isDirectory) {
+            val files = doc.listFiles().filter { it.isFile && it.length() > 0L }
+            return if (files.isNotEmpty()) {
+                FileOpResult(true, "Verified folder '${doc.name}' contains ${files.size} complete file(s).")
+            } else {
+                FileOpResult(false, "Folder '${doc.name}' contains no verified non-empty files.")
+            }
+        }
+        val name = doc.name.orEmpty()
+        val size = doc.length()
+        if (size <= 0L || com.example.execution.VerifiedFileArtifact.hasPartialExtension(name)) {
+            return FileOpResult(false, "File '$name' appears incomplete or empty ($size bytes).")
+        }
+        return FileOpResult(true, "Verified complete file '$name' (${formatBytes(size)}, uri=${doc.uri}).")
+    }
+
+    /**
+     * Compresses a folder (or single file) inside granted SAF storage into a verified .zip archive.
+     */
+    private fun compressFolderToZip(sourcePath: String, targetZipPath: String): FileOpResult {
+        val roots = getGrantedRootsOrFail() ?: return noAccessResult()
+        val src = resolveExistingEntry(sourcePath)
+            ?: return FileOpResult(false, "Source '$sourcePath' was not found to compress.")
+        val writableRoot = roots.firstOrNull { it.canWrite() }
+            ?: return FileOpResult(false, "Granted folder is read-only.")
+
+        val zipName = targetZipPath.trim()
+            .ifBlank { "${src.name ?: "archive"}.zip" }
+            .let { if (it.endsWith(".zip", ignoreCase = true)) it else "$it.zip" }
+        val existingZip = writableRoot.findFile(zipName)
+        existingZip?.delete()
+        val zipDoc = writableRoot.createFile("application/zip", zipName)
+            ?: return FileOpResult(false, "Failed to create ZIP archive '$zipName'.")
+
+        val filesToPack = if (src.isDirectory) {
+            src.listFiles().filter { it.isFile && it.length() >= 0L }
+        } else {
+            listOf(src)
+        }
+        if (filesToPack.isEmpty()) {
+            zipDoc.delete()
+            return FileOpResult(false, "No files found inside '${src.name}' to compress.")
+        }
+
+        val ok = runCatching {
+            context.contentResolver.openOutputStream(zipDoc.uri, "wt")?.use { outStream ->
+                ZipOutputStream(outStream).use { zos ->
+                    for (entryFile in filesToPack) {
+                        val entryName = entryFile.name ?: continue
+                        zos.putNextEntry(ZipEntry(entryName))
+                        context.contentResolver.openInputStream(entryFile.uri)?.use { input ->
+                            input.copyTo(zos)
+                        }
+                        zos.closeEntry()
+                    }
+                    zos.finish()
+                }
+            } ?: return@runCatching false
+            zipDoc.length() > 0L
+        }.getOrDefault(false)
+
+        return if (ok) {
+            FileOpResult(
+                true,
+                "Compressed ${filesToPack.size} file(s) into '$zipName' (${formatBytes(zipDoc.length())}).",
+            )
+        } else {
+            zipDoc.delete()
+            FileOpResult(false, "Failed compressing '${src.name}' into '$zipName'.")
+        }
+    }
+
+    /**
+     * Queries granted SAF folders AND MediaStore Downloads for files matching [nameHint]
+     * so [com.example.execution.IntelligentWaitingMonitor] can verify actual downloaded/saved files.
+     */
+    fun findMatchingVerifiedFiles(
+        nameHint: String? = null,
+        modifiedAfterMs: Long = 0L,
+        maxResults: Int = 12,
+    ): List<com.example.execution.VerifiedFileArtifact> {
+        val hint = nameHint?.trim()?.lowercase(Locale.US).orEmpty()
+        val found = mutableListOf<com.example.execution.VerifiedFileArtifact>()
+
+        val roots = getPersistedTreeUris().mapNotNull { DocumentFile.fromTreeUri(context, it) }
+        for (root in roots) {
+            collectMatchingDocFiles(root, hint, modifiedAfterMs, found, maxResults, depth = 0)
+            if (found.size >= maxResults) break
+        }
+
+        if (found.size < maxResults && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching {
+                val projection = arrayOf(
+                    MediaStore.MediaColumns._ID,
+                    MediaStore.MediaColumns.DISPLAY_NAME,
+                    MediaStore.MediaColumns.SIZE,
+                    MediaStore.MediaColumns.DATE_MODIFIED,
+                )
+                val uri = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+                context.contentResolver.query(
+                    uri,
+                    projection,
+                    null,
+                    null,
+                    "${MediaStore.MediaColumns.DATE_MODIFIED} DESC",
+                )?.use { cursor ->
+                    val idCol = cursor.getColumnIndex(MediaStore.MediaColumns._ID)
+                    val nameCol = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                    val sizeCol = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                    val modCol = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED)
+                    while (cursor.moveToNext() && found.size < maxResults) {
+                        val name = if (nameCol >= 0) cursor.getString(nameCol).orEmpty() else ""
+                        if (name.isBlank()) continue
+                        if (hint.isNotEmpty() && !name.lowercase(Locale.US).contains(hint)) continue
+                        val size = if (sizeCol >= 0) cursor.getLong(sizeCol) else 0L
+                        val modMs = if (modCol >= 0) cursor.getLong(modCol) * 1000L else 0L
+                        if (modifiedAfterMs > 0L && modMs > 0L && modMs < modifiedAfterMs) continue
+                        val id = if (idCol >= 0) cursor.getLong(idCol) else 0L
+                        val itemUri = Uri.withAppendedPath(uri, id.toString()).toString()
+                        if (found.none { it.name.equals(name, ignoreCase = true) && it.sizeBytes == size }) {
+                            found.add(
+                                com.example.execution.VerifiedFileArtifact(
+                                    name = name,
+                                    uriOrPath = itemUri,
+                                    sizeBytes = size,
+                                    isPartialTemp = com.example.execution.VerifiedFileArtifact.hasPartialExtension(name),
+                                    lastModifiedMs = modMs,
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        return found.sortedByDescending { it.lastModifiedMs }
+    }
+
+    private fun collectMatchingDocFiles(
+        dir: DocumentFile,
+        hintLower: String,
+        modifiedAfterMs: Long,
+        out: MutableList<com.example.execution.VerifiedFileArtifact>,
+        maxResults: Int,
+        depth: Int,
+    ) {
+        if (depth > 3 || out.size >= maxResults) return
+        val children = runCatching { dir.listFiles() }.getOrDefault(emptyArray())
+        for (child in children) {
+            if (out.size >= maxResults) break
+            if (child.isDirectory) {
+                collectMatchingDocFiles(child, hintLower, modifiedAfterMs, out, maxResults, depth + 1)
+            } else {
+                val name = child.name.orEmpty()
+                if (name.isBlank()) continue
+                if (hintLower.isNotEmpty() && !name.lowercase(Locale.US).contains(hintLower)) continue
+                val modMs = child.lastModified()
+                if (modifiedAfterMs > 0L && modMs > 0L && modMs < modifiedAfterMs) continue
+                out.add(
+                    com.example.execution.VerifiedFileArtifact(
+                        name = name,
+                        uriOrPath = child.uri.toString(),
+                        sizeBytes = child.length(),
+                        isPartialTemp = com.example.execution.VerifiedFileArtifact.hasPartialExtension(name),
+                        lastModifiedMs = modMs,
+                    )
+                )
+            }
         }
     }
 

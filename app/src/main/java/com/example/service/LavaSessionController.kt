@@ -22,12 +22,16 @@ import com.example.data.LavaPreferencesRepository
 import com.example.execution.CommandClassification
 import com.example.execution.ExecutionStep
 import com.example.execution.FastAiCommandPlanner
+import com.example.execution.LavaTimeScheduler
 import com.example.execution.PlannedStepTask
+import com.example.execution.ScheduledTimeTask
 import com.example.execution.StepActionKind
 import com.example.execution.StepExecutionMode
 import com.example.execution.StepExecutionOverlayState
 import com.example.execution.StepExecutionPlanner
 import com.example.execution.StepStatus
+import com.example.execution.WorkflowCheckpointCodec
+import com.example.execution.WorkflowExecutionContext
 import com.example.files.LavaFileManager
 import com.example.model.CommandExecutionResult
 import com.example.model.CommandExecutionStatus
@@ -165,6 +169,7 @@ class LavaSessionController private constructor(
     private val googleConnector = GoogleWorkspaceConnector(appContext)
     private val fileManager = LavaFileManager(appContext)
     private val communicationController = CommunicationWorkflowController(appContext, googleConnector)
+    private val timeScheduler = LavaTimeScheduler(appContext, memoryStore)
 
     private val _uiState = MutableStateFlow(
         LavaAssistantUiState(isApiKeyConfigured = aiEngine.isApiKeyConfigured)
@@ -306,6 +311,15 @@ class LavaSessionController private constructor(
         observeActiveNotifications()
         refreshAllPermissionStatuses()
         restorePersistedMemoryOnStartup()
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                timeScheduler.recoverPendingTasksOnStartup { triggered ->
+                    handleTriggeredScheduledTask(triggered)
+                }
+            }.onFailure { e ->
+                Log.w(TAG, "Failed recovering pending scheduled time tasks", e)
+            }
+        }
         // Defer PackageManager scan slightly so cold start frame rendering has 100% CPU & I/O priority.
         scope.launch(Dispatchers.IO) {
             delay(1200L)
@@ -313,6 +327,54 @@ class LavaSessionController private constructor(
                 val apps = appResolver.listLaunchableApps()
                 _uiState.update { it.copy(installedApps = apps) }
             }
+        }
+    }
+
+    suspend fun onScheduledAlarmTriggered(taskId: String) {
+        timeScheduler.fireOnceIfPending(taskId) { task ->
+            handleTriggeredScheduledTask(task)
+        }
+    }
+
+    private fun handleTriggeredScheduledTask(task: ScheduledTimeTask) {
+        scope.launch {
+            val body = task.reminderMessage.ifBlank { "Scheduled time reached: ${task.label}" }
+            val msg = ConversationMessage(
+                id = "sched_done_${task.id}",
+                role = ConversationRole.TOOL,
+                text = "${task.label} — $body",
+                toolStatus = CommandExecutionStatus.EXECUTED,
+            )
+            appendMessage(msg)
+            persistFinalizedMessageAsync(msg, extractUserMemory = false)
+
+            if (task.followUpTaskJson.isNotBlank()) {
+                val decoded = WorkflowCheckpointCodec.decode(task.followUpTaskJson)
+                if (decoded != null) {
+                    launchStepExecutionTask(decoded.first, initialContext = decoded.second)
+                }
+            }
+        }
+    }
+
+    private suspend fun requestStepConfirmation(step: ExecutionStep): Boolean {
+        val req = PendingConfirmationRequest(
+            id = step.id,
+            title = "Confirm Action",
+            description = step.textPayload?.takeIf { it.isNotBlank() } ?: step.title,
+            actionSummary = step.title,
+            confirmLabel = "Proceed",
+        )
+        val deferred = CompletableDeferred<Boolean>()
+        pendingConfirmationDeferred = deferred
+        _uiState.update { it.copy(pendingConfirmation = req) }
+        return try {
+            deferred.await()
+        } finally {
+            if (pendingConfirmationDeferred === deferred) {
+                pendingConfirmationDeferred = null
+            }
+            _uiState.update { it.copy(pendingConfirmation = null) }
         }
     }
 
@@ -1104,6 +1166,17 @@ class LavaSessionController private constructor(
         val trimmed = rawText.trim()
         if (trimmed.isEmpty()) return CommandClassification.NormalChat
 
+        if (trimmed.contains("cheap model", ignoreCase = true) ||
+            trimmed.contains("fallback to cheap", ignoreCase = true) ||
+            trimmed.contains("flash lite", ignoreCase = true)
+        ) {
+            com.example.screen.KavyaVisionInteractionEngine.preferCheapModelsOnly = true
+        } else if (trimmed.contains("pro model", ignoreCase = true) ||
+            trimmed.contains("standard model", ignoreCase = true)
+        ) {
+            com.example.screen.KavyaVisionInteractionEngine.preferCheapModelsOnly = false
+        }
+
         if (!StepExecutionPlanner.requiresAiIntentUnderstanding(trimmed, installedApps)) {
             return StepExecutionPlanner.classify(trimmed, installedApps)
         }
@@ -1114,7 +1187,7 @@ class LavaSessionController private constructor(
                 rawCommand = trimmed,
                 installedApps = installedApps,
                 apiKey = apiKey,
-                timeoutMs = 2200L,
+                timeoutMs = if (trimmed.length > 90) 3600L else 2200L,
             )
             if (aiClassified != null) {
                 return aiClassified
@@ -1143,6 +1216,32 @@ class LavaSessionController private constructor(
 
         val engine = commandExecutor.createStepExecutionEngine(
             knownAppsProvider = { _uiState.value.installedApps },
+            normalIntervalMsProvider = { _uiState.value.preferences.screenIntervalMs },
+            waitingIntervalMsProvider = { _uiState.value.preferences.waitingOperationIntervalMs },
+            timeScheduler = timeScheduler,
+            confirmationHandler = { step -> requestStepConfirmation(step) },
+            onCheckpoint = { t, ctx, status ->
+                scope.launch(Dispatchers.IO) {
+                    runCatching {
+                        memoryStore.saveWorkflowCheckpointJson(
+                            workflowId = t.id,
+                            originalCommand = t.originalCommand,
+                            status = status,
+                            checkpointJson = WorkflowCheckpointCodec.encode(t, ctx),
+                        )
+                    }
+                }
+            },
+            onNotifyUser = { title, body ->
+                appendMessage(
+                    ConversationMessage(
+                        id = UUID.randomUUID().toString(),
+                        role = ConversationRole.TOOL,
+                        text = "$title — $body",
+                        toolStatus = CommandExecutionStatus.EXECUTED,
+                    ),
+                )
+            },
         )
         val runResult = engine.executePlan(plan) { overlayState ->
             visualizationOverlayManager.updateExecutionSteps(
@@ -1202,7 +1301,10 @@ class LavaSessionController private constructor(
         }
     }
 
-    private fun launchStepExecutionTask(plan: PlannedStepTask) {
+    private fun launchStepExecutionTask(
+        plan: PlannedStepTask,
+        initialContext: WorkflowExecutionContext = WorkflowExecutionContext(originalObjective = plan.originalCommand),
+    ) {
         activeStepExecutionJob?.cancel()
         liveToolSteps.clear()
         val job = scope.launch {
@@ -1216,8 +1318,34 @@ class LavaSessionController private constructor(
             }
             val engine = commandExecutor.createStepExecutionEngine(
                 knownAppsProvider = { _uiState.value.installedApps },
+                normalIntervalMsProvider = { _uiState.value.preferences.screenIntervalMs },
+                waitingIntervalMsProvider = { _uiState.value.preferences.waitingOperationIntervalMs },
+                timeScheduler = timeScheduler,
+                confirmationHandler = { step -> requestStepConfirmation(step) },
+                onCheckpoint = { t, ctx, status ->
+                    scope.launch(Dispatchers.IO) {
+                        runCatching {
+                            memoryStore.saveWorkflowCheckpointJson(
+                                workflowId = t.id,
+                                originalCommand = t.originalCommand,
+                                status = status,
+                                checkpointJson = WorkflowCheckpointCodec.encode(t, ctx),
+                            )
+                        }
+                    }
+                },
+                onNotifyUser = { title, body ->
+                    appendMessage(
+                        ConversationMessage(
+                            id = UUID.randomUUID().toString(),
+                            role = ConversationRole.TOOL,
+                            text = "$title — $body",
+                            toolStatus = CommandExecutionStatus.EXECUTED,
+                        ),
+                    )
+                },
             )
-            val result = engine.executePlan(plan) { overlayState ->
+            val result = engine.executePlan(plan, initialContext = initialContext) { overlayState ->
                 visualizationOverlayManager.updateExecutionSteps(
                     stepsState = overlayState,
                     autoAttachSideTab = true,
@@ -1289,6 +1417,10 @@ class LavaSessionController private constructor(
 
     fun setScreenIntervalMs(intervalMs: Long) {
         scope.launch { preferencesRepo.setScreenIntervalMs(intervalMs) }
+    }
+
+    fun setWaitingOperationIntervalMs(intervalMs: Long) {
+        scope.launch { preferencesRepo.setWaitingOperationIntervalMs(intervalMs) }
     }
 
     fun setVoiceRepliesEnabled(enabled: Boolean) {

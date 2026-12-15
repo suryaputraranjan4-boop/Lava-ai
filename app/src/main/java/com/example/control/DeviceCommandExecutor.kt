@@ -11,13 +11,25 @@ import android.view.accessibility.AccessibilityNodeInfo
 import com.example.connectors.GoogleWorkspaceConnector
 import com.example.data.LavaMemoryStore
 import com.example.data.LearnedUiSelector
+import com.example.execution.ContextualStepExecutor
 import com.example.execution.ExecutionStep
+import com.example.execution.IntelligentWaitingMonitor
+import com.example.execution.LavaTimeScheduler
+import com.example.execution.NaturalTimeParser
+import com.example.execution.PlannedStepTask
+import com.example.execution.ScheduledTimeTask
 import com.example.execution.SingleStepExecutor
 import com.example.execution.StepActionKind
 import com.example.execution.StepExecutionEngine
 import com.example.execution.StepExecutionMode
 import com.example.execution.StepExecutionPlanner
 import com.example.execution.StepOutcome
+import com.example.execution.TimeWaitMode
+import com.example.execution.WaitConditionSpec
+import com.example.execution.WaitOperationKind
+import com.example.execution.WaitingEnvironmentProbe
+import com.example.execution.WaitingProbeSnapshot
+import com.example.execution.WorkflowExecutionContext
 import com.example.files.LavaFileManager
 import com.example.model.CommandExecutionResult
 import com.example.model.CommandExecutionStatus
@@ -35,10 +47,12 @@ import com.example.screen.KavyaVisionInteractionEngine
 import com.example.screen.KavyaVisualAction
 import com.example.screen.KavyaVisualActionType
 import com.example.screen.OpenCvUiMatcher
+import com.example.screen.PerceptualScreenChangeTracker
 import com.example.screen.PixelBounds
 import com.example.screen.PrecisionCoordinateMapper
 import com.example.screen.RecognitionLevel
 import com.example.screen.ScreenCaptureManager
+import com.example.screen.ScreenOcrRecognizer
 import com.example.screen.ShortLivedRecognitionCache
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -201,8 +215,54 @@ class DeviceCommandExecutor(
 
     companion object {
         private const val RECOGNITION_TAG = "LavaRecognition"
-        private const val NATURAL_TOUCH_PRE_DELAY_MS = 40L
-        private const val NATURAL_GESTURE_PRE_DELAY_MS = 100L
+        private const val NATURAL_TOUCH_PRE_DELAY_MS = 15L
+        private const val NATURAL_GESTURE_PRE_DELAY_MS = 35L
+    }
+
+    private data class TapVerificationOutcome(
+        val verifiedChanged: Boolean,
+        val channel: String,
+    )
+
+    /**
+     * Dual-channel post-tap verifier: checks rapid Accessibility state/digest diff first,
+     * and if static (e.g. WebViews, Flutter, Canvas, Games) falls back to perceptual bitmap diff
+     * (whole-screen + local tap patch) on a fresh MediaProjection frame.
+     */
+    private suspend fun verifyTapProducedChange(
+        beforeSnap: ScreenUiSnapshot?,
+        beforeBitmap: Bitmap?,
+        tapNormX: Float,
+        tapNormY: Float,
+        accessibility: LavaAccessibilityService?,
+        geometry: DisplayGeometry,
+        a11yTimeoutMs: Long = 420L,
+    ): TapVerificationOutcome {
+        val a11yChanged = kavyaVisionEngine.waitUntilScreenChanges(
+            previousSnapshot = beforeSnap,
+            accessibility = accessibility,
+            geometry = geometry,
+            timeoutMs = a11yTimeoutMs,
+            pollIntervalMs = 65L,
+        )
+        if (a11yChanged) {
+            return TapVerificationOutcome(verifiedChanged = true, channel = "UI change verified")
+        }
+
+        if (beforeBitmap != null && !beforeBitmap.isRecycled && screenCaptureManager.isSharing.value) {
+            val afterFrame = screenCaptureManager.captureFreshFrame(timeoutMs = 380L)
+            if (afterFrame != null && PerceptualScreenChangeTracker.hasMeaningfulVisualChange(
+                    before = beforeBitmap,
+                    after = afterFrame.bitmap,
+                    tapNormX = tapNormX,
+                    tapNormY = tapNormY,
+                )
+            ) {
+                return TapVerificationOutcome(verifiedChanged = true, channel = "Visual screen change verified")
+            }
+        }
+
+        return TapVerificationOutcome(verifiedChanged = false, channel = "No screen change detected")
     }
 
     suspend fun execute(
@@ -415,6 +475,10 @@ class DeviceCommandExecutor(
         knownApps: List<InstalledAppInfo>,
         geometry: DisplayGeometry,
         accessibility: LavaAccessibilityService?,
+        allowScrollRecovery: Boolean = true,
+        skipLocalLevelsForRecovery: Boolean = false,
+        skipOcrForRecovery: Boolean = false,
+        priorRecoveryContext: String = "",
     ): CommandExecutionResult {
         val cleanGoal = goal.trim()
         if (cleanGoal.isEmpty()) {
@@ -424,6 +488,10 @@ class DeviceCommandExecutor(
                 message = "Visual interaction requires a non-empty user goal.",
             )
         }
+
+        val cheapRequested = cleanGoal.contains("cheap model", ignoreCase = true) ||
+            cleanGoal.contains("flash lite", ignoreCase = true) ||
+            cleanGoal.contains("fallback to cheap", ignoreCase = true)
 
         val targetQuery = HierarchicalTargetRecognizer.extractDirectTargetQuery(cleanGoal)
         val beforeSnap = accessibility?.captureScreenStateSnapshot(geometry)
@@ -435,12 +503,15 @@ class DeviceCommandExecutor(
         var cachedRankedSelectors: List<LearnedUiSelector>? = null
         var lazyObservation: KavyaObservedScreen? = null
 
-        suspend fun ensureFreshObservation(): KavyaObservedScreen {
-            lazyObservation?.let { return it }
+        suspend fun ensureFreshObservation(forceNew: Boolean = skipLocalLevelsForRecovery): KavyaObservedScreen {
+            if (!forceNew) {
+                lazyObservation?.let { return it }
+            }
             val obs = kavyaVisionEngine.observeFreshScreen(
                 geometry = geometry,
                 accessibility = accessibility,
                 requireFreshFrame = true,
+                forceNewFrame = forceNew,
             )
             lazyObservation = obs
             return obs
@@ -448,13 +519,17 @@ class DeviceCommandExecutor(
 
         val outcome = HierarchicalTargetRecognizer.resolve(
             tryLevel1Accessibility = {
-                if (targetQuery == null || accessibility == null) {
+                if (skipLocalLevelsForRecovery || targetQuery == null || accessibility == null) {
                     return@resolve null
                 }
                 val l1 = accessibility.findDirectTargetNode(targetQuery, geometry)
                 when (l1.status) {
                     AccessibilityLookupStatus.UNIQUE_VERIFIED -> {
-                        resolvedLiveNode = l1.matchedNode
+                        val honestConfidence = l1.confidence.takeIf { it > 0f }
+                            ?: (l1.score / 155f).coerceIn(0.45f, 0.96f)
+                        if (honestConfidence >= HierarchicalTargetRecognizer.MIN_LOCAL_CONFIDENCE) {
+                            resolvedLiveNode = l1.matchedNode
+                        }
                         HierarchicalRecognitionOutcome(
                             verified = true,
                             resolvedLevel = RecognitionLevel.LEVEL_1_ACCESSIBILITY,
@@ -467,7 +542,7 @@ class DeviceCommandExecutor(
                             hintText = l1.hintText,
                             isSearchControl = l1.isSearchControl,
                             canPerformNativeClick = l1.canPerformNativeClick,
-                            confidence = (l1.score / 150f).coerceIn(0.75f, 1.0f),
+                            confidence = honestConfidence,
                             reason = l1.reason,
                         )
                     }
@@ -485,7 +560,7 @@ class DeviceCommandExecutor(
                 }
             },
             tryLevel2UiMemory = {
-                if (targetQuery == null || accessibility == null || memoryStore == null || initialPkg.isBlank()) {
+                if (skipLocalLevelsForRecovery || targetQuery == null || accessibility == null || memoryStore == null || initialPkg.isBlank()) {
                     return@resolve null
                 }
                 val ranked = withContext(Dispatchers.IO) {
@@ -551,18 +626,15 @@ class DeviceCommandExecutor(
                 }
             },
             tryLevel3LocalOpenCv = {
-                if (targetQuery == null || memoryStore == null || initialPkg.isBlank()) {
+                if (skipLocalLevelsForRecovery || targetQuery == null || memoryStore == null || initialPkg.isBlank()) {
                     return@resolve null
                 }
-                // Check short-lived cache for identical (package, screenDigest, targetQuery).
                 recognitionCache.get(initialPkg, initialDigest, targetQuery)?.let { cached ->
                     if (cached.resolvedLevel == RecognitionLevel.LEVEL_3_LOCAL_OPENCV) {
                         return@resolve cached
                     }
                 }
 
-                // Include selectors that have a visual reference crop (even if Accessibility ID drifted
-                // after an app layout change) so OpenCV can re-identify the moved icon locally.
                 val visualCandidates = withContext(Dispatchers.IO) {
                     val existing = cachedRankedSelectors.orEmpty().filter { !it.visualRefFileId.isNullOrBlank() }
                     if (existing.isNotEmpty()) {
@@ -652,6 +724,41 @@ class DeviceCommandExecutor(
                     reason = lastReason,
                 )
             },
+            tryLevelScreenOcr = {
+                if (skipOcrForRecovery || targetQuery == null) {
+                    return@resolve null
+                }
+                val obs = ensureFreshObservation()
+                val frame = obs.frame ?: return@resolve HierarchicalRecognitionOutcome(
+                    verified = false,
+                    resolvedLevel = RecognitionLevel.NONE,
+                    reason = "Screen frame unavailable for on-device OCR reading.",
+                )
+                val ocr = ScreenOcrRecognizer.findTargetOnScreen(
+                    bitmap = frame.bitmap,
+                    targetQuery = targetQuery,
+                    geometry = geometry,
+                )
+                if (ocr.verified && ocr.bounds != null) {
+                    HierarchicalRecognitionOutcome(
+                        verified = true,
+                        resolvedLevel = RecognitionLevel.LEVEL_3_5_SCREEN_OCR,
+                        pixelX = ocr.pixelX,
+                        pixelY = ocr.pixelY,
+                        bounds = ocr.bounds,
+                        matchedLabel = ocr.matchedText ?: targetQuery,
+                        confidence = ocr.confidence,
+                        reason = ocr.reason,
+                    )
+                } else {
+                    HierarchicalRecognitionOutcome(
+                        verified = false,
+                        resolvedLevel = RecognitionLevel.NONE,
+                        confidence = ocr.confidence,
+                        reason = ocr.reason,
+                    )
+                }
+            },
             tryLevel4GeminiFallback = { localFailureContext ->
                 val obs = ensureFreshObservation()
                 if (obs.frame == null) {
@@ -671,12 +778,16 @@ class DeviceCommandExecutor(
                 } else {
                     ""
                 }
+                val fullContext = listOf(priorRecoveryContext, localFailureContext)
+                    .filter { it.isNotBlank() }
+                    .joinToString("; ")
 
                 val (understanding, visualAction) = kavyaVisionEngine.analyzeFreshScreenForGoal(
                     observation = obs,
                     userGoal = cleanGoal,
                     learnedHintsSummary = learnedHints,
-                    localFailureContext = localFailureContext,
+                    localFailureContext = fullContext,
+                    forceCheapOnly = cheapRequested || KavyaVisionInteractionEngine.preferCheapModelsOnly,
                 )
 
                 if (visualAction == null || !understanding.targetFound) {
@@ -721,6 +832,46 @@ class DeviceCommandExecutor(
         }
 
         if (!outcome.verified) {
+            // Active Recovery Stage 3: if target isn't visible on current viewport and screen is scrollable,
+            // scroll down once and re-observe before failing.
+            if (allowScrollRecovery &&
+                targetQuery != null &&
+                accessibility != null &&
+                beforeSnap?.scrollableBounds?.isNotEmpty() == true
+            ) {
+                Log.i(RECOGNITION_TAG, "Target '$targetQuery' not visible on viewport; scrolling down once for recovery.")
+                val scrolled = accessibility.performSemanticScroll(ScrollDirection.DOWN) || run {
+                    val plan = AdaptiveScrollPlanner.planScrollGesture(
+                        direction = ScrollDirection.DOWN,
+                        requestedDistancePx = (geometry.heightPx * 0.42f).roundToInt(),
+                        widthPx = geometry.widthPx,
+                        heightPx = geometry.heightPx,
+                        containerBounds = beforeSnap.scrollableBounds.firstOrNull(),
+                    )
+                    accessibility.performSwipe(
+                        plan.startPxX.toFloat(),
+                        plan.startPxY.toFloat(),
+                        plan.endPxX.toFloat(),
+                        plan.endPxY.toFloat(),
+                        plan.durationMs.coerceAtMost(320L),
+                    )
+                }
+                if (scrolled) {
+                    delay(200L)
+                    recognitionCache.invalidate()
+                    kavyaVisionEngine.invalidatePerceptualCache()
+                    return executeKavyaVisualInteraction(
+                        goal = cleanGoal,
+                        knownApps = knownApps,
+                        geometry = geometry,
+                        accessibility = accessibility,
+                        allowScrollRecovery = false,
+                        skipLocalLevelsForRecovery = false,
+                        skipOcrForRecovery = false,
+                        priorRecoveryContext = "Scrolled down once to locate '$targetQuery'.",
+                    )
+                }
+            }
             return CommandExecutionResult(
                 commandName = "VISUAL_INTERACT",
                 status = CommandExecutionStatus.FAILED,
@@ -745,7 +896,7 @@ class DeviceCommandExecutor(
         }
 
         if (outcome.resolvedLevel != RecognitionLevel.LEVEL_4_GEMINI_FALLBACK) {
-            return executeVerifiedLocalTarget(
+            val localRes = executeVerifiedLocalTarget(
                 outcome = outcome,
                 targetQuery = targetQuery ?: cleanGoal,
                 liveNode = resolvedLiveNode,
@@ -754,6 +905,28 @@ class DeviceCommandExecutor(
                 geometry = geometry,
                 accessibility = accessibility,
             )
+            // Active Recovery Stage 2: if a local tap (L1/L2/L3/OCR) produced NO verified screen change,
+            // escalate automatically to Screen OCR -> Cheap Fast Gemini Vision instead of reporting fake success!
+            if (localRes.status != CommandExecutionStatus.EXECUTED && !skipOcrForRecovery) {
+                val alreadyUsedOcr = outcome.resolvedLevel == RecognitionLevel.LEVEL_3_5_SCREEN_OCR
+                Log.w(
+                    RECOGNITION_TAG,
+                    "Local tap via ${outcome.resolvedLevel} produced no verified screen change; escalating to ${if (alreadyUsedOcr) "Gemini Vision" else "Screen OCR -> Gemini Vision"} recovery."
+                )
+                recognitionCache.invalidate()
+                kavyaVisionEngine.invalidatePerceptualCache()
+                return executeKavyaVisualInteraction(
+                    goal = cleanGoal,
+                    knownApps = knownApps,
+                    geometry = geometry,
+                    accessibility = accessibility,
+                    allowScrollRecovery = false,
+                    skipLocalLevelsForRecovery = true,
+                    skipOcrForRecovery = alreadyUsedOcr,
+                    priorRecoveryContext = "Previous ${outcome.resolvedLevel} tap at (${outcome.pixelX},${outcome.pixelY}) produced NO screen change; locate the actual interactive control visually.",
+                )
+            }
+            return localRes
         }
 
         val action = outcome.geminiAction ?: return CommandExecutionResult(
@@ -784,6 +957,7 @@ class DeviceCommandExecutor(
             RecognitionLevel.LEVEL_1_ACCESSIBILITY -> "L1 Accessibility"
             RecognitionLevel.LEVEL_2_UI_MEMORY -> "L2 UI Memory"
             RecognitionLevel.LEVEL_3_LOCAL_OPENCV -> "L3 Local OpenCV"
+            RecognitionLevel.LEVEL_3_5_SCREEN_OCR -> "L3.5 Screen OCR"
             else -> "Local"
         }
         val overlay = ScreenOverlayTarget(
@@ -798,102 +972,133 @@ class DeviceCommandExecutor(
             return accessibilityRequiredResult("VISUAL_INTERACT", label, overlay)
         }
 
+        val beforeBitmap = activeFrame?.bitmap ?: screenCaptureManager.latestFrame.value?.bitmap
         delay(NATURAL_TOUCH_PRE_DELAY_MS)
         var usedNativeAction = false
-        val succeeded = if (outcome.canPerformNativeClick && liveNode != null) {
+        val dispatched = if (outcome.canPerformNativeClick && liveNode != null) {
             val nativeOk = accessibility.performNativeClick(liveNode)
             if (nativeOk) {
                 usedNativeAction = true
                 true
             } else {
-                accessibility.performTap(outcome.pixelX.toFloat(), outcome.pixelY.toFloat())
+                accessibility.performTap(outcome.pixelX.toFloat(), outcome.pixelY.toFloat(), 75L)
             }
         } else {
-            accessibility.performTap(outcome.pixelX.toFloat(), outcome.pixelY.toFloat())
+            accessibility.performTap(outcome.pixelX.toFloat(), outcome.pixelY.toFloat(), 75L)
         }
 
-        if (!succeeded) {
+        if (!dispatched) {
             return gestureResult("VISUAL_INTERACT", false, "", label, overlay)
         }
 
-        val uiChanged = kavyaVisionEngine.waitUntilScreenChanges(
-            previousSnapshot = beforeSnap,
+        var verification = verifyTapProducedChange(
+            beforeSnap = beforeSnap,
+            beforeBitmap = beforeBitmap,
+            tapNormX = normPoint.x,
+            tapNormY = normPoint.y,
             accessibility = accessibility,
             geometry = geometry,
-            timeoutMs = 550L,
-            pollIntervalMs = 130L,
+            a11yTimeoutMs = 420L,
         )
 
-        if (uiChanged || usedNativeAction) {
-            recognitionCache.invalidate()
-            val pkg = beforeSnap?.activePackage
-            if (!pkg.isNullOrBlank() && memoryStore != null) {
-                val bounds = outcome.bounds
-                val normW = bounds?.let { (it.width.toFloat() / geometry.widthPx.coerceAtLeast(1)).coerceIn(0f, 1f) } ?: 0f
-                val normH = bounds?.let { (it.height.toFloat() / geometry.heightPx.coerceAtLeast(1)).coerceIn(0f, 1f) } ?: 0f
-                val refFileId = captureVisualReferenceCropQuietly(
-                    appPackage = pkg,
-                    screenContext = beforeSnap.screenContext,
-                    targetQuery = targetQuery,
-                    label = outcome.matchedLabel,
-                    hintText = outcome.hintText,
-                    className = outcome.className,
-                    frame = activeFrame,
-                    displayBounds = bounds?.toAndroidRect(),
+        // Active Recovery Stage 1: if native ACTION_CLICK returned true yet produced NO verified
+        // screen change (very common on wrappers/RecyclerViews/WebViews), immediately retry with a
+        // real physical touch gesture at the exact bounds center!
+        if (!verification.verifiedChanged && usedNativeAction) {
+            Log.w(RECOGNITION_TAG, "Native ACTION_CLICK at $label produced no change; retrying with direct touch gesture.")
+            val retryDispatched = accessibility.performTap(outcome.pixelX.toFloat(), outcome.pixelY.toFloat(), 85L)
+            usedNativeAction = false
+            if (retryDispatched) {
+                verification = verifyTapProducedChange(
+                    beforeSnap = beforeSnap,
+                    beforeBitmap = beforeBitmap,
+                    tapNormX = normPoint.x,
+                    tapNormY = normPoint.y,
+                    accessibility = accessibility,
                     geometry = geometry,
+                    a11yTimeoutMs = 450L,
                 )
-                val appVersion = resolveInstalledAppVersion(pkg)
-                withContext(Dispatchers.IO) {
-                    runCatching {
-                        if (!outcome.matchedSelectorId.isNullOrBlank()) {
-                            memoryStore.recordSelectorVerificationSuccess(
-                                selectorId = outcome.matchedSelectorId,
-                                recognitionMethod = outcome.resolvedLevel.name,
-                                normCenterX = normPoint.x,
-                                normCenterY = normPoint.y,
-                                normWidth = normW.takeIf { it > 0f },
-                                normHeight = normH.takeIf { it > 0f },
-                                visualRefFileId = refFileId,
-                                displayWidthPx = geometry.widthPx,
-                                displayHeightPx = geometry.heightPx,
-                                displayRotation = geometry.rotationDegrees,
-                            )
-                        } else {
-                            memoryStore.saveLearnedSelector(
-                                appPackage = pkg,
-                                screenContext = beforeSnap.screenContext,
-                                targetQuery = targetQuery,
-                                viewIdResourceName = outcome.viewIdResourceName,
-                                className = outcome.className,
-                                label = outcome.matchedLabel,
-                                hintText = outcome.hintText,
-                                isSearchControl = outcome.isSearchControl,
-                                normCenterX = normPoint.x,
-                                normCenterY = normPoint.y,
-                                normWidth = normW,
-                                normHeight = normH,
-                                visualRefFileId = refFileId,
-                                recognitionMethod = outcome.resolvedLevel.name,
-                                appVersion = appVersion,
-                                displayWidthPx = geometry.widthPx,
-                                displayHeightPx = geometry.heightPx,
-                                displayRotation = geometry.rotationDegrees,
-                            )
-                        }
-                    }
-                }
-                if (uiChanged) {
-                    saveSkillQuietly(
-                        appPackage = pkg,
-                        screenContext = beforeSnap.screenContext,
-                        summary = "Tapped \"$targetQuery\" via $levelLabel",
-                    )
-                }
             }
         }
 
+        val canObserveScreen = beforeSnap != null || beforeBitmap != null
+        if (!verification.verifiedChanged && canObserveScreen) {
+            // NEVER report fake success when nothing changed on screen!
+            return CommandExecutionResult(
+                commandName = "VISUAL_INTERACT",
+                status = CommandExecutionStatus.FAILED,
+                message = "Tap at $label [$levelLabel] did not produce a verified screen change.",
+                scaledCoordinatesLabel = label,
+                targetOverlay = overlay,
+            )
+        }
+
+        recognitionCache.invalidate()
+        val pkg = beforeSnap?.activePackage
+        if (!pkg.isNullOrBlank() && memoryStore != null && verification.verifiedChanged) {
+            val bounds = outcome.bounds
+            val normW = bounds?.let { (it.width.toFloat() / geometry.widthPx.coerceAtLeast(1)).coerceIn(0f, 1f) } ?: 0f
+            val normH = bounds?.let { (it.height.toFloat() / geometry.heightPx.coerceAtLeast(1)).coerceIn(0f, 1f) } ?: 0f
+            val refFileId = captureVisualReferenceCropQuietly(
+                appPackage = pkg,
+                screenContext = beforeSnap.screenContext,
+                targetQuery = targetQuery,
+                label = outcome.matchedLabel,
+                hintText = outcome.hintText,
+                className = outcome.className,
+                frame = activeFrame,
+                displayBounds = bounds?.toAndroidRect(),
+                geometry = geometry,
+            )
+            val appVersion = resolveInstalledAppVersion(pkg)
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    if (!outcome.matchedSelectorId.isNullOrBlank()) {
+                        memoryStore.recordSelectorVerificationSuccess(
+                            selectorId = outcome.matchedSelectorId,
+                            recognitionMethod = outcome.resolvedLevel.name,
+                            normCenterX = normPoint.x,
+                            normCenterY = normPoint.y,
+                            normWidth = normW.takeIf { it > 0f },
+                            normHeight = normH.takeIf { it > 0f },
+                            visualRefFileId = refFileId,
+                            displayWidthPx = geometry.widthPx,
+                            displayHeightPx = geometry.heightPx,
+                            displayRotation = geometry.rotationDegrees,
+                        )
+                    } else {
+                        memoryStore.saveLearnedSelector(
+                            appPackage = pkg,
+                            screenContext = beforeSnap.screenContext,
+                            targetQuery = targetQuery,
+                            viewIdResourceName = outcome.viewIdResourceName,
+                            className = outcome.className,
+                            label = outcome.matchedLabel,
+                            hintText = outcome.hintText,
+                            isSearchControl = outcome.isSearchControl,
+                            normCenterX = normPoint.x,
+                            normCenterY = normPoint.y,
+                            normWidth = normW,
+                            normHeight = normH,
+                            visualRefFileId = refFileId,
+                            recognitionMethod = outcome.resolvedLevel.name,
+                            appVersion = appVersion,
+                            displayWidthPx = geometry.widthPx,
+                            displayHeightPx = geometry.heightPx,
+                            displayRotation = geometry.rotationDegrees,
+                        )
+                    }
+                }
+            }
+            saveSkillQuietly(
+                appPackage = pkg,
+                screenContext = beforeSnap.screenContext,
+                summary = "Tapped \"$targetQuery\" via $levelLabel",
+            )
+        }
+
         val nativeTag = if (usedNativeAction) " via native ACTION_CLICK" else ""
-        val verifyTag = if (uiChanged) " (UI change verified)" else ""
+        val verifyTag = if (verification.verifiedChanged) " (${verification.channel})" else ""
         return gestureResult(
             commandName = "VISUAL_INTERACT",
             succeeded = true,
@@ -1171,10 +1376,13 @@ class DeviceCommandExecutor(
             )
         }
 
-        // Phase 2: Execution (Kavya TouchController priority: native Accessibility action -> element center tap -> validated visual gesture)
+        // Phase 2: Execution + Active Recovery (native click -> gesture retry -> raw visual point retry)
+        val beforeBitmap = screenCaptureManager.latestFrame.value?.bitmap
         delay(NATURAL_TOUCH_PRE_DELAY_MS)
         var usedNativeAction = false
-        val succeeded = when {
+        var finalPxX = refined.pixelX
+        var finalPxY = refined.pixelY
+        val dispatched = when {
             preferNativeClick && refined.canPerformNativeClick && refined.matchedNode != null -> {
                 val nativeOk = accessibility.performNativeClick(refined.matchedNode)
                 if (nativeOk) {
@@ -1196,18 +1404,78 @@ class DeviceCommandExecutor(
             else -> performGesture(accessibility, refined.pixelX.toFloat(), refined.pixelY.toFloat())
         }
 
-        if (!succeeded) {
+        if (!dispatched) {
             return gestureResult(commandName, false, "", label, overlay)
         }
 
-        // Phase 3: Event-driven screen verification & Lava Learning UI persistence
-        val uiChanged = kavyaVisionEngine.waitUntilScreenChanges(
-            previousSnapshot = beforeSnap,
+        // Phase 3: Dual-channel verification (rapid Accessibility diff + perceptual visual diff)
+        var verification = verifyTapProducedChange(
+            beforeSnap = beforeSnap,
+            beforeBitmap = beforeBitmap,
+            tapNormX = normPoint.x,
+            tapNormY = normPoint.y,
             accessibility = accessibility,
             geometry = geometry,
-            timeoutMs = 550L,
-            pollIntervalMs = 130L,
+            a11yTimeoutMs = 450L,
         )
+
+        // Recovery 1A: If native click produced no screen change, retry with a direct physical touch gesture.
+        if (!verification.verifiedChanged && usedNativeAction) {
+            Log.w(RECOGNITION_TAG, "Native click on $label produced no change; retrying with touch gesture.")
+            val retryOk = performGesture(accessibility, refined.pixelX.toFloat(), refined.pixelY.toFloat())
+            usedNativeAction = false
+            if (retryOk) {
+                verification = verifyTapProducedChange(
+                    beforeSnap = beforeSnap,
+                    beforeBitmap = beforeBitmap,
+                    tapNormX = normPoint.x,
+                    tapNormY = normPoint.y,
+                    accessibility = accessibility,
+                    geometry = geometry,
+                    a11yTimeoutMs = 450L,
+                )
+            }
+        }
+
+        // Recovery 1B: If UI-bounds snapping pulled the tap away from the raw visual coordinate and
+        // still produced no change, retry tapping the exact raw visual center!
+        val driftFromVisual = abs(refined.pixelX - pt.pixelX) + abs(refined.pixelY - pt.pixelY)
+        if (!verification.verifiedChanged && refined.wasRefinedByUiBounds && driftFromVisual > 12) {
+            Log.w(RECOGNITION_TAG, "Refined tap $label produced no change; retrying exact visual point (${pt.pixelX}, ${pt.pixelY}).")
+            val rawOk = performGesture(accessibility, pt.pixelX.toFloat(), pt.pixelY.toFloat())
+            if (rawOk) {
+                finalPxX = pt.pixelX
+                finalPxY = pt.pixelY
+                verification = verifyTapProducedChange(
+                    beforeSnap = beforeSnap,
+                    beforeBitmap = beforeBitmap,
+                    tapNormX = pt.normX,
+                    tapNormY = pt.normY,
+                    accessibility = accessibility,
+                    geometry = geometry,
+                    a11yTimeoutMs = 450L,
+                )
+            }
+        }
+
+        val finalNorm = PrecisionCoordinateMapper.toNormalized(finalPxX, finalPxY, geometry)
+        val finalLabel = "($finalPxX, $finalPxY) px on ${geometry.widthPx}x${geometry.heightPx}$extraLabelSuffix$matchSuffix"
+        val finalOverlay = overlay.copy(
+            startNormX = finalNorm.x,
+            startNormY = finalNorm.y,
+            pixelLabel = "$finalPxX, $finalPxY px",
+        )
+
+        val canObserveScreen = beforeSnap != null || beforeBitmap != null
+        if (!verification.verifiedChanged && canObserveScreen) {
+            return CommandExecutionResult(
+                commandName = commandName,
+                status = CommandExecutionStatus.FAILED,
+                message = "$actionVerb $finalLabel did not produce a verified screen change after recovery.",
+                scaledCoordinatesLabel = finalLabel,
+                targetOverlay = finalOverlay,
+            )
+        }
 
         val pkg = refined.packageName ?: beforeSnap?.activePackage
         val queryKey = targetLabel?.trim()?.takeIf { it.isNotEmpty() }
@@ -1216,58 +1484,54 @@ class DeviceCommandExecutor(
             refined.matchedNodeLabel != null ||
             refined.isSearchControl ||
             visualBoxRect != null
-        if (pkg != null && queryKey != null && hasLearnMetadata) {
-            if (uiChanged || usedNativeAction) {
-                recognitionCache.invalidate()
-                val cropBounds = visualBoxRect ?: refined.matchedNode?.let { node ->
-                    Rect().also { r -> runCatching { node.getBoundsInScreen(r) } }.takeIf { it.width() >= 14 && it.height() >= 14 }
-                }
-                val normW = cropBounds?.let { (it.width().toFloat() / geometry.widthPx.coerceAtLeast(1)).coerceIn(0f, 1f) } ?: 0f
-                val normH = cropBounds?.let { (it.height().toFloat() / geometry.heightPx.coerceAtLeast(1)).coerceIn(0f, 1f) } ?: 0f
-                val visualRefFileId = captureVisualReferenceCropQuietly(
-                    appPackage = pkg,
-                    screenContext = beforeSnap?.screenContext ?: pkg,
-                    targetQuery = queryKey,
-                    label = refined.matchedNodeLabel,
-                    hintText = refined.hintText,
-                    className = refined.className,
-                    frame = screenCaptureManager.latestFrame.value,
-                    displayBounds = cropBounds,
-                    geometry = geometry,
-                )
-                val appVersion = resolveInstalledAppVersion(pkg)
-                withContext(Dispatchers.IO) {
-                    runCatching {
-                        memoryStore?.saveLearnedSelector(
-                            appPackage = pkg,
-                            screenContext = beforeSnap?.screenContext ?: pkg,
-                            targetQuery = queryKey,
-                            viewIdResourceName = refined.viewIdResourceName,
-                            className = refined.className,
-                            label = refined.matchedNodeLabel,
-                            hintText = refined.hintText,
-                            isSearchControl = refined.isSearchControl,
-                            normCenterX = normPoint.x,
-                            normCenterY = normPoint.y,
-                            normWidth = normW,
-                            normHeight = normH,
-                            visualRefFileId = visualRefFileId,
-                            recognitionMethod = if (usedNativeAction) RecognitionLevel.LEVEL_1_ACCESSIBILITY.name else RecognitionLevel.LEVEL_4_GEMINI_FALLBACK.name,
-                            appVersion = appVersion,
-                            displayWidthPx = geometry.widthPx,
-                            displayHeightPx = geometry.heightPx,
-                            displayRotation = geometry.rotationDegrees,
-                        )
-                    }
-                }
-                if (uiChanged) {
-                    saveSkillQuietly(
+        if (pkg != null && queryKey != null && hasLearnMetadata && verification.verifiedChanged) {
+            recognitionCache.invalidate()
+            val cropBounds = visualBoxRect ?: refined.matchedNode?.let { node ->
+                Rect().also { r -> runCatching { node.getBoundsInScreen(r) } }.takeIf { it.width() >= 14 && it.height() >= 14 }
+            }
+            val normW = cropBounds?.let { (it.width().toFloat() / geometry.widthPx.coerceAtLeast(1)).coerceIn(0f, 1f) } ?: 0f
+            val normH = cropBounds?.let { (it.height().toFloat() / geometry.heightPx.coerceAtLeast(1)).coerceIn(0f, 1f) } ?: 0f
+            val visualRefFileId = captureVisualReferenceCropQuietly(
+                appPackage = pkg,
+                screenContext = beforeSnap?.screenContext ?: pkg,
+                targetQuery = queryKey,
+                label = refined.matchedNodeLabel,
+                hintText = refined.hintText,
+                className = refined.className,
+                frame = screenCaptureManager.latestFrame.value,
+                displayBounds = cropBounds,
+                geometry = geometry,
+            )
+            val appVersion = resolveInstalledAppVersion(pkg)
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    memoryStore?.saveLearnedSelector(
                         appPackage = pkg,
                         screenContext = beforeSnap?.screenContext ?: pkg,
-                        summary = "$actionVerb \"$queryKey\"${if (refined.isSearchControl) " (search control)" else ""}",
+                        targetQuery = queryKey,
+                        viewIdResourceName = refined.viewIdResourceName,
+                        className = refined.className,
+                        label = refined.matchedNodeLabel,
+                        hintText = refined.hintText,
+                        isSearchControl = refined.isSearchControl,
+                        normCenterX = finalNorm.x,
+                        normCenterY = finalNorm.y,
+                        normWidth = normW,
+                        normHeight = normH,
+                        visualRefFileId = visualRefFileId,
+                        recognitionMethod = if (usedNativeAction) RecognitionLevel.LEVEL_1_ACCESSIBILITY.name else RecognitionLevel.LEVEL_4_GEMINI_FALLBACK.name,
+                        appVersion = appVersion,
+                        displayWidthPx = geometry.widthPx,
+                        displayHeightPx = geometry.heightPx,
+                        displayRotation = geometry.rotationDegrees,
                     )
                 }
             }
+            saveSkillQuietly(
+                appPackage = pkg,
+                screenContext = beforeSnap?.screenContext ?: pkg,
+                summary = "$actionVerb \"$queryKey\"${if (refined.isSearchControl) " (search control)" else ""}",
+            )
         }
 
         val methodTag = when {
@@ -1275,13 +1539,13 @@ class DeviceCommandExecutor(
             usedNativeAction -> " via native ACTION_CLICK"
             else -> ""
         }
-        val verifyTag = if (uiChanged) " (UI change verified)" else ""
+        val verifyTag = if (verification.verifiedChanged) " (${verification.channel})" else ""
         return gestureResult(
             commandName = commandName,
             succeeded = true,
-            successMessage = "$actionVerb $label$methodTag$verifyTag",
-            scaledLabel = label,
-            overlay = overlay,
+            successMessage = "$actionVerb $finalLabel$methodTag$verifyTag",
+            scaledLabel = finalLabel,
+            overlay = finalOverlay,
         )
     }
 
@@ -2137,20 +2401,33 @@ class DeviceCommandExecutor(
      */
     fun createStepExecutionEngine(
         knownAppsProvider: () -> List<InstalledAppInfo>,
+        normalIntervalMsProvider: () -> Long = { 2000L },
+        waitingIntervalMsProvider: () -> Long = { 5000L },
+        timeScheduler: LavaTimeScheduler? = null,
+        confirmationHandler: (suspend (ExecutionStep) -> Boolean)? = null,
+        onCheckpoint: (suspend (PlannedStepTask, WorkflowExecutionContext, String) -> Unit)? = null,
+        onNotifyUser: ((String, String) -> Unit)? = null,
     ): StepExecutionEngine {
         return StepExecutionEngine(
-            stepExecutor = SingleStepExecutor { step ->
+            contextualExecutor = ContextualStepExecutor { step, wfContext ->
                 val geometry = PrecisionCoordinateMapper.currentDisplayGeometry(context)
                 val accessibility = LavaAccessibilityService.activeService
                 val knownApps = knownAppsProvider()
 
                 when (step.actionKind) {
                     StepActionKind.OPEN_APP -> {
+                        val contextPkg = if (step.contextInputKey == "installed_package") {
+                            wfContext.getArtifact("installed_package")
+                        } else {
+                            null
+                        }
                         val resolvedApp = StepExecutionPlanner.resolveInstalledApp(
-                            step.targetPackage ?: step.targetAppQuery,
+                            contextPkg ?: step.targetPackage ?: step.targetAppQuery,
                             knownApps,
                         )
-                        val expectedPkg = resolvedApp?.packageName ?: step.targetPackage?.takeIf { it.contains('.') }
+                        val expectedPkg = resolvedApp?.packageName
+                            ?: contextPkg?.takeIf { it.contains('.') }
+                            ?: step.targetPackage?.takeIf { it.contains('.') }
                         val currentPkg = accessibility?.captureScreenStateSnapshot(geometry)?.activePackage
                         if (!expectedPkg.isNullOrBlank() && matchesExpectedPackage(currentPkg, expectedPkg)) {
                             StepOutcome(
@@ -2378,7 +2655,7 @@ class DeviceCommandExecutor(
                                         knownApps,
                                     )
                                     if (openRes.status != CommandExecutionStatus.EXECUTED) {
-                                        return@SingleStepExecutor StepOutcome(false, openRes.message, StepExecutionMode.DIRECT)
+                                        return@ContextualStepExecutor StepOutcome(false, openRes.message, StepExecutionMode.DIRECT)
                                     }
                                     waitForForegroundPackage(resolvedPkg, accessibility, geometry, maxWaitMs = 3600L)
                                 }
@@ -2465,11 +2742,394 @@ class DeviceCommandExecutor(
                         StepOutcome(true, "Waited for screen to settle.", StepExecutionMode.DIRECT)
                     }
 
+                    StepActionKind.WAIT_FOR_OPERATION, StepActionKind.WAIT_FOR_CONDITION -> {
+                        val opKind = step.waitOperationKind ?: if (step.actionKind == StepActionKind.WAIT_FOR_CONDITION) {
+                            WaitOperationKind.UI_CONDITION
+                        } else {
+                            WaitOperationKind.FILE_DOWNLOAD
+                        }
+                        val spec = WaitConditionSpec(
+                            operationKind = opKind,
+                            description = step.title,
+                            expectedTextOrButton = step.waitConditionText,
+                            expectedDisappearText = step.waitDisappearText,
+                            expectedPackageName = step.targetPackage,
+                            expectedFileNameHint = step.fileSourcePath
+                                ?: wfContext.getArtifact(step.contextInputKey)
+                                ?: step.textPayload,
+                            expectedPercentage = step.waitTargetPercentage,
+                            expectedAppOrScreen = step.targetAppQuery,
+                            expectedMinFiles = if (step.title.contains("3", ignoreCase = true) || step.title.contains("all", ignoreCase = true)) 3 else 1,
+                            maxWaitMs = step.waitMs.takeIf { it > 0L } ?: (15 * 60_000L),
+                        )
+                        val waitStartedAtMs = System.currentTimeMillis() - 10_000L
+                        val monitor = IntelligentWaitingMonitor(
+                            probe = buildWaitingEnvironmentProbe(
+                                geometry = geometry,
+                                modifiedAfterMs = waitStartedAtMs,
+                            ),
+                            waitingIntervalMsProvider = waitingIntervalMsProvider,
+                            onHandleTransientDialog = { waitSpec, snap ->
+                                if (waitSpec.operationKind == WaitOperationKind.APP_INSTALLATION) {
+                                    handleInstallerDialogIfVisible(snap, knownApps, geometry)
+                                }
+                            },
+                        )
+                        val res = monitor.awaitCompletion(spec)
+                        val ctxUpdates = linkedMapOf<String, String>()
+                        res.verifiedFile?.let { file ->
+                            val outKey = step.contextOutputKey ?: "latest_verified_file"
+                            ctxUpdates[outKey] = file.uriOrPath
+                            ctxUpdates["${outKey}_name"] = file.name
+                        }
+                        if (res.verifiedFiles.size > 1) {
+                            ctxUpdates["verified_files_list"] = res.verifiedFiles.joinToString("|") { it.uriOrPath }
+                        }
+                        res.verifiedPackage?.let { pkg ->
+                            ctxUpdates["installed_package"] = pkg
+                        }
+                        res.matchedElementText?.let { matched ->
+                            ctxUpdates["matched_condition_text"] = matched
+                        }
+                        StepOutcome(
+                            success = res.completed,
+                            detail = res.detail,
+                            modeUsed = StepExecutionMode.ACCESSIBILITY_UI,
+                            contextUpdates = ctxUpdates,
+                            discoveredFile = res.verifiedFile,
+                            observedWaitIntervalsMs = res.observedIntervalsMs,
+                            isRecoverableFailure = !res.completed && !res.stalledOrTimedOut,
+                        )
+                    }
+
+                    StepActionKind.WAIT_FOR_TIME -> {
+                        val nowMs = System.currentTimeMillis()
+                        val effectiveTargetMs = when {
+                            step.timeWaitMode == TimeWaitMode.ABSOLUTE_CLOCK_TIME && step.targetEpochMs > 0L -> {
+                                // Preserved absolute clock time (e.g., 3:15 PM): if a preceding download finished
+                                // AFTER 3:15 PM, remaining is 0 and we proceed immediately!
+                                step.targetEpochMs
+                            }
+                            step.waitMs > 0L -> {
+                                // Relative duration starts fresh right NOW (e.g., after video render finishes).
+                                nowMs + step.waitMs
+                            }
+                            step.targetEpochMs > 0L -> step.targetEpochMs
+                            else -> nowMs
+                        }
+                        val remainingMs = NaturalTimeParser.computeRemainingUntilPreservedTarget(effectiveTargetMs, nowMs)
+                        val taskId = LavaTimeScheduler.newTaskId()
+                        if (remainingMs > 0L) {
+                            val scheduled = ScheduledTimeTask(
+                                id = taskId,
+                                originalCommand = wfContext.originalObjective.ifBlank { step.title },
+                                label = step.title,
+                                mode = step.timeWaitMode ?: TimeWaitMode.RELATIVE_DURATION,
+                                targetEpochMs = effectiveTargetMs,
+                                createdAtMs = nowMs,
+                                durationMs = remainingMs,
+                                isReminderOnly = false,
+                                reminderMessage = step.textPayload ?: step.title,
+                            )
+                            timeScheduler?.scheduleTask(scheduled, onTaskTriggered = null)
+                            if (timeScheduler != null) {
+                                timeScheduler.waitUntilTargetTimestamp(effectiveTargetMs)
+                                timeScheduler.cancelTask(taskId)
+                            } else {
+                                while (true) {
+                                    val left = effectiveTargetMs - System.currentTimeMillis()
+                                    if (left <= 0L) break
+                                    delay(left.coerceAtMost(5_000L))
+                                }
+                            }
+                            val reachedLabel = NaturalTimeParser.formatClockTime(effectiveTargetMs)
+                            StepOutcome(
+                                success = true,
+                                detail = "Target time reached ($reachedLabel).",
+                                modeUsed = StepExecutionMode.DIRECT,
+                                contextUpdates = mapOf("last_time_reached" to reachedLabel),
+                            )
+                        } else {
+                            val reachedLabel = NaturalTimeParser.formatClockTime(effectiveTargetMs)
+                            StepOutcome(
+                                success = true,
+                                detail = "Target time ($reachedLabel) already reached — continuing immediately.",
+                                modeUsed = StepExecutionMode.DIRECT,
+                                contextUpdates = mapOf("last_time_reached" to reachedLabel),
+                            )
+                        }
+                    }
+
+                    StepActionKind.NOTIFY_USER -> {
+                        val artifactInfo = wfContext.getArtifact(step.contextInputKey)
+                        val body = buildString {
+                            append(step.textPayload?.takeIf { it.isNotBlank() } ?: step.title)
+                            if (!artifactInfo.isNullOrBlank() && !contains(artifactInfo)) {
+                                append(" ($artifactInfo)")
+                            }
+                        }
+                        timeScheduler?.postReminderNotification(
+                            taskId = "notify_${step.id}",
+                            title = step.title.ifBlank { "Lava Update" },
+                            body = body,
+                        )
+                        onNotifyUser?.invoke(step.title.ifBlank { "Lava Update" }, body)
+                        StepOutcome(
+                            success = true,
+                            detail = body,
+                            modeUsed = StepExecutionMode.DIRECT,
+                        )
+                    }
+
+                    StepActionKind.FILE_OPERATION -> {
+                        val fm = fileManager
+                        if (fm == null) {
+                            StepOutcome(false, "File manager is unavailable.", StepExecutionMode.DIRECT)
+                        } else {
+                            val act = step.fileAction?.trim()?.lowercase(Locale.US).orEmpty().ifBlank { "verify" }
+                            val resolvedSrc = step.fileSourcePath?.let { wfContext.getArtifact(it) ?: it }
+                                ?: wfContext.getArtifact(step.contextInputKey)
+                                ?: step.textPayload.orEmpty()
+                            val resolvedTarget = step.fileTargetPath?.let { wfContext.getArtifact(it) ?: it }
+                            val result = fm.execute(
+                                action = act,
+                                pathOrQuery = resolvedSrc,
+                                targetPath = resolvedTarget.orEmpty(),
+                                content = step.textPayload.orEmpty(),
+                            )
+                            val updates = linkedMapOf<String, String>()
+                            if (result.success) {
+                                val outKey = step.contextOutputKey
+                                val outVal = resolvedTarget?.takeIf { it.isNotBlank() } ?: resolvedSrc
+                                if (!outKey.isNullOrBlank() && outVal.isNotBlank()) {
+                                    updates[outKey] = outVal
+                                }
+                            }
+                            StepOutcome(
+                                success = result.success,
+                                detail = result.message,
+                                modeUsed = StepExecutionMode.DIRECT,
+                                contextUpdates = updates,
+                            )
+                        }
+                    }
+
+                    StepActionKind.INSTALL_APK -> {
+                        val apkRef = wfContext.getArtifact(step.contextInputKey)
+                            ?: wfContext.getArtifact("downloaded_apk")
+                            ?: step.fileSourcePath
+                        val fm = fileManager
+                        if (!apkRef.isNullOrBlank() && fm != null) {
+                            fm.execute(action = "open", pathOrQuery = apkRef)
+                            delay(500L)
+                        } else if (accessibility != null) {
+                            executeKavyaVisualInteraction(
+                                goal = "Tap Install or open downloaded APK file",
+                                knownApps = knownApps,
+                                geometry = geometry,
+                                accessibility = accessibility,
+                            )
+                        }
+                        val installSpec = WaitConditionSpec(
+                            operationKind = WaitOperationKind.APP_INSTALLATION,
+                            description = step.title,
+                            expectedPackageName = step.targetPackage,
+                            expectedFileNameHint = apkRef,
+                            maxWaitMs = step.waitMs.takeIf { it > 0L } ?: (10 * 60_000L),
+                        )
+                        val monitor = IntelligentWaitingMonitor(
+                            probe = buildWaitingEnvironmentProbe(
+                                geometry = geometry,
+                                modifiedAfterMs = System.currentTimeMillis() - 60_000L,
+                            ),
+                            waitingIntervalMsProvider = waitingIntervalMsProvider,
+                            onHandleTransientDialog = { _, snap ->
+                                handleInstallerDialogIfVisible(snap, knownApps, geometry)
+                            },
+                        )
+                        val installRes = monitor.awaitCompletion(installSpec)
+                        val updates = linkedMapOf<String, String>()
+                        installRes.verifiedPackage?.let { updates["installed_package"] = it }
+                        StepOutcome(
+                            success = installRes.completed,
+                            detail = installRes.detail,
+                            modeUsed = StepExecutionMode.ACCESSIBILITY_UI,
+                            contextUpdates = updates,
+                            observedWaitIntervalsMs = installRes.observedIntervalsMs,
+                            isRecoverableFailure = !installRes.completed && !installRes.stalledOrTimedOut,
+                        )
+                    }
+
+                    StepActionKind.SHARE_OR_ATTACH_CONTENT -> {
+                        val artifactValue = wfContext.getArtifact(step.contextInputKey)
+                            ?: wfContext.verifiedFiles.values.lastOrNull()?.uriOrPath
+                            ?: step.textPayload.orEmpty()
+                        val recipient = step.recipient.orEmpty()
+                        val targetApp = step.targetAppQuery.orEmpty()
+                        val goal = buildString {
+                            append(step.title)
+                            if (artifactValue.isNotBlank()) append(" using $artifactValue")
+                            if (recipient.isNotBlank()) append(" to $recipient")
+                            if (targetApp.isNotBlank()) append(" in $targetApp")
+                        }
+                        if (step.title.contains("share", ignoreCase = true) && step.contextOutputKey != null && recipient.isBlank()) {
+                            val res = executeKavyaVisualInteraction(
+                                goal = "Tap Share and copy link for ${step.targetAppQuery ?: "current content"}",
+                                knownApps = knownApps,
+                                geometry = geometry,
+                                accessibility = accessibility,
+                            )
+                            val ok = res.status == CommandExecutionStatus.EXECUTED
+                            StepOutcome(
+                                success = ok,
+                                detail = res.message,
+                                modeUsed = StepExecutionMode.ACCESSIBILITY_UI,
+                                contextUpdates = if (ok && !step.contextOutputKey.isNullOrBlank()) {
+                                    mapOf(step.contextOutputKey to (artifactValue.ifBlank { res.message }))
+                                } else {
+                                    emptyMap()
+                                },
+                            )
+                        } else if (targetApp.contains("whatsapp", ignoreCase = true) && recipient.isNotBlank() && artifactValue.startsWith("http")) {
+                            val directRes = communicationController?.prepareWhatsAppMessage(recipient, artifactValue)
+                            if (directRes != null && directRes.success) {
+                                waitForChatReady("com.whatsapp", accessibility, geometry, maxWaitMs = 3400L)
+                                StepOutcome(
+                                    success = true,
+                                    detail = directRes.message,
+                                    modeUsed = StepExecutionMode.DIRECT,
+                                    skipRemainingAutoSend = !directRes.requiresManualSendStep,
+                                )
+                            } else {
+                                val res = executeKavyaVisualInteraction(goal, knownApps, geometry, accessibility)
+                                StepOutcome(res.status == CommandExecutionStatus.EXECUTED, res.message, StepExecutionMode.ACCESSIBILITY_UI)
+                            }
+                        } else {
+                            val res = executeKavyaVisualInteraction(goal, knownApps, geometry, accessibility)
+                            StepOutcome(
+                                success = res.status == CommandExecutionStatus.EXECUTED,
+                                detail = res.message,
+                                modeUsed = StepExecutionMode.ACCESSIBILITY_UI,
+                                contextUpdates = if (res.status == CommandExecutionStatus.EXECUTED && !step.contextOutputKey.isNullOrBlank()) {
+                                    mapOf(step.contextOutputKey to artifactValue.ifBlank { res.message })
+                                } else {
+                                    emptyMap()
+                                },
+                            )
+                        }
+                    }
+
+                    StepActionKind.USER_CONFIRMATION_GATE -> {
+                        StepOutcome(true, "Confirmed by user.", StepExecutionMode.DIRECT)
+                    }
+
                     StepActionKind.LIVE_AI_TOOL -> {
                         StepOutcome(true, step.detail, StepExecutionMode.LIVE_TOOL)
                     }
                 }
-            }
+            },
+            normalIntervalMsProvider = normalIntervalMsProvider,
+            confirmationHandler = confirmationHandler,
+            onCheckpoint = onCheckpoint,
         )
+    }
+
+    private fun buildWaitingEnvironmentProbe(
+        geometry: DisplayGeometry,
+        modifiedAfterMs: Long,
+    ): WaitingEnvironmentProbe = WaitingEnvironmentProbe { spec ->
+        val accessibility = LavaAccessibilityService.activeService
+        val uiSnap = accessibility?.captureScreenStateSnapshot(geometry)
+        val visibleTexts = uiSnap?.textPositions?.keys?.toList().orEmpty()
+        val combinedUiLower = visibleTexts.joinToString(" ").lowercase(Locale.US)
+        val hasLoading = combinedUiLower.contains("loading") ||
+            combinedUiLower.contains("downloading") ||
+            combinedUiLower.contains("uploading") ||
+            combinedUiLower.contains("installing") ||
+            combinedUiLower.contains("generating") ||
+            combinedUiLower.contains("rendering") ||
+            combinedUiLower.contains("processing") ||
+            combinedUiLower.contains("please wait")
+
+        val activeNotifications = LavaNotificationListenerService.notificationsFlow.value
+        val notifTexts = activeNotifications.map { n ->
+            listOf(n.appName, n.title, n.text, n.subText)
+                .filter { it.isNotBlank() }
+                .joinToString(" ")
+        }
+
+        val files = if (spec.operationKind in setOf(
+                WaitOperationKind.FILE_DOWNLOAD,
+                WaitOperationKind.APK_DOWNLOAD,
+                WaitOperationKind.LARGE_FILE_TRANSFER,
+                WaitOperationKind.VIDEO_RENDERING,
+                WaitOperationKind.AI_IMAGE_GENERATION,
+                WaitOperationKind.AI_VIDEO_GENERATION,
+                WaitOperationKind.UI_CONDITION,
+            )
+        ) {
+            runCatching {
+                fileManager?.findMatchingVerifiedFiles(
+                    nameHint = spec.expectedFileNameHint,
+                    modifiedAfterMs = modifiedAfterMs,
+                ).orEmpty()
+            }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
+
+        val installedPkgs = if (spec.operationKind == WaitOperationKind.APP_INSTALLATION ||
+            !spec.expectedPackageName.isNullOrBlank()
+        ) {
+            val expected = spec.expectedPackageName?.trim()
+            if (!expected.isNullOrBlank()) {
+                val exists = runCatching { context.packageManager.getPackageInfo(expected, 0) != null }.getOrDefault(false)
+                if (exists) setOf(expected) else emptySet()
+            } else {
+                emptySet()
+            }
+        } else {
+            emptySet()
+        }
+
+        val notifMarkedComplete = notifTexts.any { t ->
+            val low = t.lowercase(Locale.US)
+            low.contains("download complete") || low.contains("downloaded") || low.contains("install complete")
+        }
+
+        WaitingProbeSnapshot(
+            timestampMs = System.currentTimeMillis(),
+            foregroundPackage = uiSnap?.activePackage,
+            visibleTexts = visibleTexts,
+            hasLoadingIndicator = hasLoading,
+            notificationTexts = notifTexts,
+            matchingFiles = files,
+            installedPackages = installedPkgs,
+            hasGeneratedMediaArtifact = files.any { it.isCompleteCandidate },
+            isDownloadMarkedCompleteBySystem = notifMarkedComplete,
+        )
+    }
+
+    private suspend fun handleInstallerDialogIfVisible(
+        snapshot: WaitingProbeSnapshot,
+        knownApps: List<InstalledAppInfo>,
+        geometry: DisplayGeometry,
+    ) {
+        val accessibility = LavaAccessibilityService.activeService ?: return
+        val pkg = snapshot.foregroundPackage.orEmpty().lowercase(Locale.US)
+        val isPackageInstaller = pkg.contains("packageinstaller") || pkg.contains("vending")
+        if (!isPackageInstaller) return
+        val hasInstallBtn = snapshot.visibleTexts.any {
+            val clean = it.trim().lowercase(Locale.US)
+            clean == "install" || clean == "update" || clean == "install anyway"
+        }
+        if (hasInstallBtn) {
+            executeKavyaVisualInteraction(
+                goal = "Tap Install button",
+                knownApps = knownApps,
+                geometry = geometry,
+                accessibility = accessibility,
+            )
+        }
     }
 }

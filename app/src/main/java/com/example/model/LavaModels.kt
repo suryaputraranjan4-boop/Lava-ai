@@ -423,6 +423,7 @@ data class LavaPreferences(
     val continuousListening: Boolean = true,
     val continuousScreenObserve: Boolean = false,
     val screenIntervalMs: Long = 2000L,
+    val waitingOperationIntervalMs: Long = 5000L,
     val voiceRepliesEnabled: Boolean = true,
     val onboardingCompleted: Boolean = false,
     val customGeminiApiKey: String = "",

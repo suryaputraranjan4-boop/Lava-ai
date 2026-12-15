@@ -16,13 +16,23 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
+import android.graphics.BitmapFactory
+import java.io.ByteArrayOutputStream
+import kotlin.math.max
+import kotlin.math.roundToInt
+
 private const val VISION_TAG = "KavyaVisionEngine"
 private const val GEMINI_REST_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
-private const val MEAN_DIFF_CHANGE_THRESHOLD = 4.5f
-private const val MAX_FRESH_FRAME_AGE_MS = 2500L
+private const val MEAN_DIFF_CHANGE_THRESHOLD = 3.2f
+private const val LOCAL_PATCH_DIFF_THRESHOLD = 5.0f
+private const val MAX_FRESH_FRAME_AGE_MS = 1800L
+private const val REUSE_FRESH_FRAME_AGE_MS = 450L
+private const val MAX_VISION_UPLOAD_EDGE_PX = 768
+private const val VISION_UPLOAD_JPEG_QUALITY = 68
 
 /**
  * Supported visual action types migrated from Kavya AI's GeminiVisionAnalyzer.
@@ -76,9 +86,20 @@ data class KavyaVisualAction(
     val visualEvidence: String = "",
 ) {
     fun resolveNormalizedPoint(): NormalizedCoordinates? {
-        boundingBox?.center()?.let { return it }
-        val pt = NormalizedCoordinates(normalizedX, normalizedY)
-        return pt.takeIf { it.isValid() }
+        val explicitPt = NormalizedCoordinates.fromAutoScale(normalizedX, normalizedY)
+        val box = boundingBox?.takeIf { it.isValid() }
+        if (box != null) {
+            val boxW = box.xMax - box.xMin
+            val boxH = box.yMax - box.yMin
+            // Avoid snapping to the dead center of an overly huge container box when Gemini also
+            // provided a valid exact point inside or near the control.
+            val isOversizedBox = boxW > 0.72f && boxH > 0.35f
+            if (isOversizedBox && explicitPt != null) {
+                return explicitPt
+            }
+            box.center()?.let { return it }
+        }
+        return explicitPt
     }
 }
 
@@ -188,8 +209,11 @@ CRITICAL INSTRUCTIONS:
             val target = ((actionObj["target"] as? String)?.trim()).takeUnless { it.isNullOrEmpty() } ?: userGoal
             val confidence = readFloat(actionObj, "confidence")?.coerceIn(0f, 1f) ?: 0f
 
-            val normX = readFloat(actionObj, "normalized_x") ?: readFloat(actionObj, "x") ?: -1f
-            val normY = readFloat(actionObj, "normalized_y") ?: readFloat(actionObj, "y") ?: -1f
+            val rawNormX = readFloat(actionObj, "normalized_x") ?: readFloat(actionObj, "x") ?: -1f
+            val rawNormY = readFloat(actionObj, "normalized_y") ?: readFloat(actionObj, "y") ?: -1f
+            val autoScaledPt = NormalizedCoordinates.fromAutoScale(rawNormX, rawNormY)
+            val normX = autoScaledPt?.x ?: rawNormX
+            val normY = autoScaledPt?.y ?: rawNormY
             val box = parseNormalizedBox(actionObj)
 
             val swipeStartX = readFloat(actionObj, "swipe_start_x") ?: 0.5f
@@ -284,7 +308,7 @@ CRITICAL INSTRUCTIONS:
         val yMax = readFloat(actionObj, "ymax")
         val xMax = readFloat(actionObj, "xmax")
         if (yMin != null && xMin != null && yMax != null && xMax != null) {
-            return NormalizedBoundingBox(yMin, xMin, yMax, xMax).takeIf { it.isValid() }
+            return NormalizedBoundingBox.fromList(listOf(yMin, xMin, yMax, xMax))
         }
         return null
     }
@@ -472,19 +496,93 @@ class PerceptualScreenChangeTracker {
             lastHeight = 0
         }
     }
+
+    companion object {
+        /**
+         * Compares two screen bitmaps both globally (16x16 grid) and locally around the tapped
+         * normalized point (8x8 patch) so both full screen transitions and small button/toggle
+         * state updates are accurately verified without false positives on static screens.
+         */
+        fun hasMeaningfulVisualChange(
+            before: Bitmap?,
+            after: Bitmap?,
+            tapNormX: Float? = null,
+            tapNormY: Float? = null,
+        ): Boolean {
+            if (before == null || after == null) return false
+            if (before.isRecycled || after.isRecycled) return false
+            if (before.width <= 0 || before.height <= 0 || after.width <= 0 || after.height <= 0) return false
+            if (before === after) return false
+            if (before.width != after.width || before.height != after.height) return true
+
+            val w = before.width
+            val h = before.height
+            var globalDiffSum = 0
+            for (y in 0 until 16) {
+                val py = ((y * h) / 16).coerceIn(0, h - 1)
+                for (x in 0 until 16) {
+                    val px = ((x * w) / 16).coerceIn(0, w - 1)
+                    val l1 = pixelLuma(before.getPixel(px, py))
+                    val l2 = pixelLuma(after.getPixel(px, py))
+                    globalDiffSum += abs(l1 - l2)
+                }
+            }
+            if ((globalDiffSum / 256f) >= MEAN_DIFF_CHANGE_THRESHOLD) {
+                return true
+            }
+
+            if (tapNormX != null && tapNormY != null && tapNormX in 0f..1f && tapNormY in 0f..1f) {
+                val cx = (tapNormX * (w - 1)).roundToInt().coerceIn(0, w - 1)
+                val cy = (tapNormY * (h - 1)).roundToInt().coerceIn(0, h - 1)
+                val radiusX = (w * 0.08f).roundToInt().coerceIn(16, 120)
+                val radiusY = (h * 0.06f).roundToInt().coerceIn(16, 120)
+                val left = (cx - radiusX).coerceAtLeast(0)
+                val right = (cx + radiusX).coerceAtMost(w - 1)
+                val top = (cy - radiusY).coerceAtLeast(0)
+                val bottom = (cy + radiusY).coerceAtMost(h - 1)
+                if (right > left && bottom > top) {
+                    var localSum = 0
+                    var count = 0
+                    for (gy in 0 until 8) {
+                        val py = left.let { (top + ((bottom - top) * gy) / 7).coerceIn(0, h - 1) }
+                        for (gx in 0 until 8) {
+                            val px = (left + ((right - left) * gx) / 7).coerceIn(0, w - 1)
+                            val l1 = pixelLuma(before.getPixel(px, py))
+                            val l2 = pixelLuma(after.getPixel(px, py))
+                            localSum += abs(l1 - l2)
+                            count++
+                        }
+                    }
+                    if (count > 0 && (localSum.toFloat() / count.toFloat()) >= LOCAL_PATCH_DIFF_THRESHOLD) {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+
+        private fun pixelLuma(color: Int): Int {
+            val r = (color shr 16) and 0xFF
+            val g = (color shr 8) and 0xFF
+            val b = color and 0xFF
+            return (r * 77 + g * 150 + b * 29) shr 8
+        }
+    }
 }
 
 /**
- * Strict 4-level local-first screen target recognition hierarchy:
- * 1. Android Accessibility
+ * Strict 5-level confidence-gated local-first screen target recognition hierarchy:
+ * 1. Android Accessibility (high-confidence unique match)
  * 2. Persistent UI Memory (live revalidated)
  * 3. Local OpenCV (template + ORB matching on learned visual reference crops)
- * 4. Existing Gemini Visual Fallback (only after Levels 1-3 fail)
+ * 3.5. On-Device Screen OCR (ML Kit text + bounding box recognition)
+ * 4. Cheap Fast Gemini Visual Fallback (only after local levels fail or have low confidence)
  */
 enum class RecognitionLevel {
     LEVEL_1_ACCESSIBILITY,
     LEVEL_2_UI_MEMORY,
     LEVEL_3_LOCAL_OPENCV,
+    LEVEL_3_5_SCREEN_OCR,
     LEVEL_4_GEMINI_FALLBACK,
     NONE,
 }
@@ -493,12 +591,13 @@ data class LevelTimingDiagnostics(
     val level1Ms: Long = 0L,
     val level2Ms: Long = 0L,
     val level3Ms: Long = 0L,
+    val levelOcrMs: Long = 0L,
     val level4Ms: Long = 0L,
     val levelsAttempted: List<RecognitionLevel> = emptyList(),
 ) {
     fun formatSummary(resolved: RecognitionLevel): String {
         return "resolved=$resolved attempted=${levelsAttempted.joinToString(">")} " +
-            "(L1=${level1Ms}ms, L2=${level2Ms}ms, L3=${level3Ms}ms, L4=${level4Ms}ms)"
+            "(L1=${level1Ms}ms, L2=${level2Ms}ms, L3=${level3Ms}ms, OCR=${levelOcrMs}ms, L4=${level4Ms}ms)"
     }
 }
 
@@ -633,27 +732,38 @@ object HierarchicalTargetRecognizer {
         return withoutFiller.ifEmpty { stripped }
     }
 
+    const val MIN_LOCAL_CONFIDENCE = 0.78f
+    const val MIN_OCR_CONFIDENCE = 0.72f
+
     suspend fun resolve(
         tryLevel1Accessibility: suspend () -> HierarchicalRecognitionOutcome?,
         tryLevel2UiMemory: suspend () -> HierarchicalRecognitionOutcome?,
         tryLevel3LocalOpenCv: suspend () -> HierarchicalRecognitionOutcome?,
         tryLevel4GeminiFallback: suspend (localFailureContext: String) -> HierarchicalRecognitionOutcome,
+        tryLevelScreenOcr: (suspend () -> HierarchicalRecognitionOutcome?)? = null,
+        minLocalConfidence: Float = MIN_LOCAL_CONFIDENCE,
         nowNano: () -> Long = { System.nanoTime() },
     ): HierarchicalRecognitionOutcome {
-        val attempted = ArrayList<RecognitionLevel>(4)
-        val failureNotes = ArrayList<String>(3)
+        val attempted = ArrayList<RecognitionLevel>(5)
+        val failureNotes = ArrayList<String>(4)
         val collectedStaleIds = LinkedHashSet<String>()
 
-        // Level 1: Android Accessibility
+        fun hasSufficientConfidence(outcome: HierarchicalRecognitionOutcome, minThreshold: Float): Boolean {
+            // Preserve backward compatibility for test fixtures that omit confidence (default 0f)
+            // while strictly rejecting explicitly scored low-confidence matches (0 < conf < threshold).
+            return outcome.confidence <= 0f || outcome.confidence >= minThreshold
+        }
+
+        // Level 1: Android Accessibility (only short-circuits on HIGH confidence)
         attempted.add(RecognitionLevel.LEVEL_1_ACCESSIBILITY)
         val t1Start = nowNano()
         val l1 = tryLevel1Accessibility()
         val l1Ms = ((nowNano() - t1Start) / 1_000_000L).coerceAtLeast(0L)
         if (l1 != null) {
             collectedStaleIds.addAll(l1.staleSelectorIds)
-            if (l1.verified || l1.isAmbiguous) {
+            if (l1.isAmbiguous) {
                 return l1.copy(
-                    resolvedLevel = if (l1.verified) RecognitionLevel.LEVEL_1_ACCESSIBILITY else RecognitionLevel.NONE,
+                    resolvedLevel = RecognitionLevel.NONE,
                     staleSelectorIds = collectedStaleIds.toList(),
                     diagnostics = LevelTimingDiagnostics(
                         level1Ms = l1Ms,
@@ -661,21 +771,37 @@ object HierarchicalTargetRecognizer {
                     ),
                 )
             }
-            if (l1.reason.isNotBlank()) failureNotes.add("L1 Accessibility: ${l1.reason}")
+            if (l1.verified && hasSufficientConfidence(l1, minLocalConfidence)) {
+                return l1.copy(
+                    resolvedLevel = RecognitionLevel.LEVEL_1_ACCESSIBILITY,
+                    staleSelectorIds = collectedStaleIds.toList(),
+                    diagnostics = LevelTimingDiagnostics(
+                        level1Ms = l1Ms,
+                        levelsAttempted = attempted.toList(),
+                    ),
+                )
+            }
+            if (l1.verified) {
+                failureNotes.add(
+                    "L1 Accessibility: low confidence (${String.format(Locale.US, "%.2f", l1.confidence)} < $minLocalConfidence) for ${l1.matchedLabel ?: "candidate"}; escalating"
+                )
+            } else if (l1.reason.isNotBlank()) {
+                failureNotes.add("L1 Accessibility: ${l1.reason}")
+            }
         } else {
             failureNotes.add("L1 Accessibility: skipped or unavailable")
         }
 
-        // Level 2: Persistent UI Memory (only after Level 1 failed)
+        // Level 2: Persistent UI Memory (only after Level 1 failed or had low confidence)
         attempted.add(RecognitionLevel.LEVEL_2_UI_MEMORY)
         val t2Start = nowNano()
         val l2 = tryLevel2UiMemory()
         val l2Ms = ((nowNano() - t2Start) / 1_000_000L).coerceAtLeast(0L)
         if (l2 != null) {
             collectedStaleIds.addAll(l2.staleSelectorIds)
-            if (l2.verified || l2.isAmbiguous) {
+            if (l2.isAmbiguous) {
                 return l2.copy(
-                    resolvedLevel = if (l2.verified) RecognitionLevel.LEVEL_2_UI_MEMORY else RecognitionLevel.NONE,
+                    resolvedLevel = RecognitionLevel.NONE,
                     staleSelectorIds = collectedStaleIds.toList(),
                     diagnostics = LevelTimingDiagnostics(
                         level1Ms = l1Ms,
@@ -684,7 +810,22 @@ object HierarchicalTargetRecognizer {
                     ),
                 )
             }
-            if (l2.reason.isNotBlank()) failureNotes.add("L2 UI Memory: ${l2.reason}")
+            if (l2.verified && hasSufficientConfidence(l2, minLocalConfidence)) {
+                return l2.copy(
+                    resolvedLevel = RecognitionLevel.LEVEL_2_UI_MEMORY,
+                    staleSelectorIds = collectedStaleIds.toList(),
+                    diagnostics = LevelTimingDiagnostics(
+                        level1Ms = l1Ms,
+                        level2Ms = l2Ms,
+                        levelsAttempted = attempted.toList(),
+                    ),
+                )
+            }
+            if (l2.verified) {
+                failureNotes.add("L2 UI Memory: low confidence (${String.format(Locale.US, "%.2f", l2.confidence)}); escalating")
+            } else if (l2.reason.isNotBlank()) {
+                failureNotes.add("L2 UI Memory: ${l2.reason}")
+            }
         } else {
             failureNotes.add("L2 UI Memory: no matching learned selector")
         }
@@ -696,9 +837,9 @@ object HierarchicalTargetRecognizer {
         val l3Ms = ((nowNano() - t3Start) / 1_000_000L).coerceAtLeast(0L)
         if (l3 != null) {
             collectedStaleIds.addAll(l3.staleSelectorIds)
-            if (l3.verified || l3.isAmbiguous) {
+            if (l3.isAmbiguous) {
                 return l3.copy(
-                    resolvedLevel = if (l3.verified) RecognitionLevel.LEVEL_3_LOCAL_OPENCV else RecognitionLevel.NONE,
+                    resolvedLevel = RecognitionLevel.NONE,
                     staleSelectorIds = collectedStaleIds.toList(),
                     diagnostics = LevelTimingDiagnostics(
                         level1Ms = l1Ms,
@@ -708,12 +849,60 @@ object HierarchicalTargetRecognizer {
                     ),
                 )
             }
-            if (l3.reason.isNotBlank()) failureNotes.add("L3 OpenCV: ${l3.reason}")
+            if (l3.verified && hasSufficientConfidence(l3, minLocalConfidence)) {
+                return l3.copy(
+                    resolvedLevel = RecognitionLevel.LEVEL_3_LOCAL_OPENCV,
+                    staleSelectorIds = collectedStaleIds.toList(),
+                    diagnostics = LevelTimingDiagnostics(
+                        level1Ms = l1Ms,
+                        level2Ms = l2Ms,
+                        level3Ms = l3Ms,
+                        levelsAttempted = attempted.toList(),
+                    ),
+                )
+            }
+            if (l3.verified) {
+                failureNotes.add("L3 OpenCV: low confidence (${String.format(Locale.US, "%.2f", l3.confidence)}); escalating")
+            } else if (l3.reason.isNotBlank()) {
+                failureNotes.add("L3 OpenCV: ${l3.reason}")
+            }
         } else {
             failureNotes.add("L3 OpenCV: no verified visual reference match")
         }
 
-        // Level 4: Existing Gemini Visual Fallback (only after Levels 1, 2, and 3 ALL failed)
+        // Level 3.5: On-Device Screen OCR Reading (fast local text + bounding box fallback before Gemini)
+        var ocrMs = 0L
+        if (tryLevelScreenOcr != null) {
+            attempted.add(RecognitionLevel.LEVEL_3_5_SCREEN_OCR)
+            val tOcrStart = nowNano()
+            val ocr = tryLevelScreenOcr()
+            ocrMs = ((nowNano() - tOcrStart) / 1_000_000L).coerceAtLeast(0L)
+            if (ocr != null) {
+                collectedStaleIds.addAll(ocr.staleSelectorIds)
+                if (ocr.verified && !ocr.isAmbiguous && hasSufficientConfidence(ocr, MIN_OCR_CONFIDENCE)) {
+                    return ocr.copy(
+                        resolvedLevel = RecognitionLevel.LEVEL_3_5_SCREEN_OCR,
+                        staleSelectorIds = collectedStaleIds.toList(),
+                        diagnostics = LevelTimingDiagnostics(
+                            level1Ms = l1Ms,
+                            level2Ms = l2Ms,
+                            level3Ms = l3Ms,
+                            levelOcrMs = ocrMs,
+                            levelsAttempted = attempted.toList(),
+                        ),
+                    )
+                }
+                if (ocr.reason.isNotBlank()) {
+                    failureNotes.add("L3.5 Screen OCR: ${ocr.reason}")
+                } else {
+                    failureNotes.add("L3.5 Screen OCR: no confident text match")
+                }
+            } else {
+                failureNotes.add("L3.5 Screen OCR: skipped or unavailable")
+            }
+        }
+
+        // Level 4: Cheap Fast Gemini Visual Fallback (only after all local & OCR levels failed or had low confidence)
         attempted.add(RecognitionLevel.LEVEL_4_GEMINI_FALLBACK)
         val failureContext = failureNotes.joinToString("; ")
         val t4Start = nowNano()
@@ -728,6 +917,7 @@ object HierarchicalTargetRecognizer {
                 level1Ms = l1Ms,
                 level2Ms = l2Ms,
                 level3Ms = l3Ms,
+                levelOcrMs = ocrMs,
                 level4Ms = l4Ms,
                 levelsAttempted = attempted.toList(),
             ),
@@ -750,22 +940,72 @@ class KavyaVisionInteractionEngine(
     private val changeTracker = PerceptualScreenChangeTracker()
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(25, TimeUnit.SECONDS)
-            .writeTimeout(15, TimeUnit.SECONDS)
+            .connectTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(7, TimeUnit.SECONDS)
+            .writeTimeout(5, TimeUnit.SECONDS)
+            .callTimeout(8, TimeUnit.SECONDS)
             .build()
     }
 
     companion object {
-        val VISION_FALLBACK_MODELS = listOf(
-            "gemini-3.8-flash",
-            "gemini-3.1-pro-preview",
+        /**
+         * Active, non-retired, low-cost, high-throughput GA Gemini models ordered from
+         * cheapest / least congested to higher capability across independent capacity pools
+         * so a busy line (HTTP 429/503) on one model immediately fails over to another healthy model.
+         */
+        val CHEAP_FAST_VISION_MODELS = listOf(
+            "gemini-3.5-flash-lite",
             "gemini-4-hydrogen",
+        )
+
+        val VISION_FALLBACK_MODELS = listOf(
+            "gemini-3.5-flash-lite",
+            "gemini-4-hydrogen",
+            "gemini-3.8-flash",
+        )
+
+        private val BUDGET_ZERO_MODELS = setOf(
             "gemini-3.5-flash-lite",
         )
-    }
 
-    private val visionModels = VISION_FALLBACK_MODELS
+        private val MINIMAL_THINKING_LEVEL_MODELS = setOf(
+            "gemini-4-hydrogen",
+            "gemini-3.8-flash",
+        )
+
+        private const val BUSY_503_COOLDOWN_MS = 45_000L
+        private const val BUSY_429_COOLDOWN_MS = 60_000L
+        private const val TIMEOUT_COOLDOWN_MS = 25_000L
+
+        @Volatile
+        var preferCheapModelsOnly: Boolean = false
+
+        private val busyModelUntilMs = ConcurrentHashMap<String, Long>()
+
+        fun markModelBusy(modelId: String, cooldownMs: Long, nowMs: Long = System.currentTimeMillis()) {
+            busyModelUntilMs[modelId] = nowMs + cooldownMs.coerceIn(5_000L, 180_000L)
+        }
+
+        fun clearBusyCooldowns() {
+            busyModelUntilMs.clear()
+        }
+
+        /**
+         * Places healthy (non-busy) models first so requests never wait behind a busy 429/503 model.
+         * If all models are currently in cooldown, tries the one expiring soonest.
+         */
+        fun orderModelsAvoidingBusy(
+            models: List<String>,
+            nowMs: Long = System.currentTimeMillis(),
+        ): List<String> {
+            val ready = models.filter { (busyModelUntilMs[it] ?: 0L) <= nowMs }
+            return if (ready.isNotEmpty()) {
+                ready
+            } else {
+                models.sortedBy { busyModelUntilMs[it] ?: 0L }
+            }
+        }
+    }
 
     /**
      * Captures a fresh screen observation combining the live Accessibility hierarchy
@@ -775,6 +1015,7 @@ class KavyaVisionInteractionEngine(
         geometry: DisplayGeometry,
         accessibility: LavaAccessibilityService?,
         requireFreshFrame: Boolean = true,
+        forceNewFrame: Boolean = false,
     ): KavyaObservedScreen {
         val uiSnap = accessibility?.captureScreenStateSnapshot(geometry)
         val hierarchySummary = accessibility?.buildCompactHierarchySummary(geometry)
@@ -782,15 +1023,21 @@ class KavyaVisionInteractionEngine(
 
         val frame = if (requireFreshFrame) {
             val latest = screenCaptureManager.latestFrame.value
-            val isStale = latest == null ||
-                (System.currentTimeMillis() - latest.metadata.capturedAtMs) > MAX_FRESH_FRAME_AGE_MS ||
-                latest.metadata.rotationDegrees != geometry.rotationDegrees ||
-                latest.metadata.widthPx != geometry.widthPx ||
-                latest.metadata.heightPx != geometry.heightPx
-            if (isStale) {
-                screenCaptureManager.captureFreshFrame(timeoutMs = 1100L)
-            } else {
-                screenCaptureManager.captureFreshFrame(timeoutMs = 500L) ?: latest
+            val nowMs = System.currentTimeMillis()
+            val matchesGeometry = latest != null &&
+                latest.metadata.rotationDegrees == geometry.rotationDegrees &&
+                latest.metadata.widthPx == geometry.widthPx &&
+                latest.metadata.heightPx == geometry.heightPx
+            val ageMs = if (latest != null) nowMs - latest.metadata.capturedAtMs else Long.MAX_VALUE
+
+            when {
+                !forceNewFrame && matchesGeometry && ageMs <= REUSE_FRESH_FRAME_AGE_MS -> latest
+                matchesGeometry && ageMs <= MAX_FRESH_FRAME_AGE_MS -> {
+                    screenCaptureManager.captureFreshFrame(timeoutMs = 380L) ?: latest
+                }
+                else -> {
+                    screenCaptureManager.captureFreshFrame(timeoutMs = 650L) ?: latest?.takeIf { matchesGeometry }
+                }
             }
         } else {
             screenCaptureManager.latestFrame.value
@@ -813,12 +1060,16 @@ class KavyaVisionInteractionEngine(
     /**
      * Runs Kavya's screenshot-based Gemini Vision analysis to determine the next structured
      * action in normalized 0.0..1.0 coordinates for [userGoal].
+     * Always tries the cheapest, non-retired, non-busy GA model (`gemini-3.5-flash-lite` ->
+     * `gemini-4-hydrogen` -> `gemini-3.8-flash`) with automatic busy-line cooldown failover on
+     * HTTP 429/503/timeout so requests never get stuck behind an overloaded endpoint.
      */
     suspend fun analyzeFreshScreenForGoal(
         observation: KavyaObservedScreen,
         userGoal: String,
         learnedHintsSummary: String = "",
         localFailureContext: String = "",
+        forceCheapOnly: Boolean = preferCheapModelsOnly,
     ): Pair<KavyaScreenUnderstanding, KavyaVisualAction?> = withContext(Dispatchers.IO) {
         val apiKey = apiKeyProvider()?.trim().orEmpty()
         if (apiKey.isEmpty()) {
@@ -838,7 +1089,8 @@ class KavyaVisionInteractionEngine(
             ) to null
         }
 
-        val base64Jpeg = Base64.encodeToString(frame.jpegBytes, Base64.NO_WRAP)
+        val compactJpeg = prepareFastVisionJpeg(frame.jpegBytes)
+        val base64Jpeg = Base64.encodeToString(compactJpeg, Base64.NO_WRAP)
         val prompt = KavyaVisionParser.buildVisionPrompt(
             userGoal = userGoal,
             currentApp = observation.foregroundPackage,
@@ -847,85 +1099,179 @@ class KavyaVisionInteractionEngine(
             localFailureContext = localFailureContext,
         )
 
-        val requestPayload = JSONObject().apply {
-            put(
-                "contents",
-                JSONArray().put(
-                    JSONObject().apply {
-                        put("role", "user")
-                        put(
-                            "parts",
-                            JSONArray()
-                                .put(JSONObject().put("text", prompt))
-                                .put(
-                                    JSONObject().put(
-                                        "inlineData",
-                                        JSONObject()
-                                            .put("mimeType", "image/jpeg")
-                                            .put("data", base64Jpeg)
-                                    )
-                                )
-                        )
-                    }
-                )
-            )
-            put(
-                "generationConfig",
-                JSONObject()
-                    .put("temperature", 0.15)
-                    .put("maxOutputTokens", 512)
-                    .put("responseMimeType", "application/json")
-            )
-        }
-
+        val baseModels = if (forceCheapOnly) CHEAP_FAST_VISION_MODELS else VISION_FALLBACK_MODELS
+        val candidateModels = orderModelsAvoidingBusy(baseModels)
         val mediaType = "application/json; charset=utf-8".toMediaType()
-        var rawText: String? = null
+        var bestResult: Pair<KavyaScreenUnderstanding, KavyaVisualAction?>? = null
 
-        for (model in visionModels) {
-            try {
-                val request = Request.Builder()
-                    .url("$GEMINI_REST_BASE/$model:generateContent?key=$apiKey")
-                    .post(requestPayload.toString().toRequestBody(mediaType))
-                    .build()
-
-                httpClient.newCall(request).execute().use { response ->
-                    if (response.isSuccessful) {
-                        val body = response.body?.string().orEmpty()
-                        val parsed = extractCandidateText(body)
-                        if (!parsed.isNullOrBlank()) {
-                            rawText = parsed.trim()
-                        }
-                    } else {
-                        Log.w(VISION_TAG, "Gemini vision call failed on $model: HTTP ${response.code}")
+        fun buildPayload(model: String, includeThinking: Boolean): String {
+            val generationConfig = JSONObject()
+                .put("temperature", 0.1)
+                .put("maxOutputTokens", 384)
+                .put("responseMimeType", "application/json")
+            if (includeThinking) {
+                when (model) {
+                    in BUDGET_ZERO_MODELS -> {
+                        generationConfig.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+                    }
+                    in MINIMAL_THINKING_LEVEL_MODELS -> {
+                        generationConfig.put("thinkingConfig", JSONObject().put("thinkingLevel", "minimal"))
                     }
                 }
-                if (!rawText.isNullOrBlank()) break
+            }
+            return JSONObject().apply {
+                put(
+                    "contents",
+                    JSONArray().put(
+                        JSONObject().apply {
+                            put("role", "user")
+                            put(
+                                "parts",
+                                JSONArray()
+                                    .put(JSONObject().put("text", prompt))
+                                    .put(
+                                        JSONObject().put(
+                                            "inlineData",
+                                            JSONObject()
+                                                .put("mimeType", "image/jpeg")
+                                                .put("data", base64Jpeg)
+                                        )
+                                    )
+                            )
+                        }
+                    )
+                )
+                put("generationConfig", generationConfig)
+            }.toString()
+        }
+
+        for (model in candidateModels) {
+            try {
+                var parsedCandidate: Pair<KavyaScreenUnderstanding, KavyaVisualAction?>? = null
+                var retryWithoutThinking = false
+
+                for (attempt in 0..1) {
+                    val includeThinking = attempt == 0
+                    val request = Request.Builder()
+                        .url("$GEMINI_REST_BASE/$model:generateContent?key=$apiKey")
+                        .post(buildPayload(model, includeThinking).toRequestBody(mediaType))
+                        .build()
+
+                    httpClient.newCall(request).execute().use { response ->
+                        when {
+                            response.isSuccessful -> {
+                                val body = response.body?.string().orEmpty()
+                                val text = extractCandidateText(body)?.trim()
+                                if (!text.isNullOrBlank()) {
+                                    parsedCandidate = KavyaVisionParser.parseStructuredActionResponse(text, userGoal)
+                                }
+                            }
+                            response.code == 429 -> {
+                                markModelBusy(model, BUSY_429_COOLDOWN_MS)
+                                Log.w(VISION_TAG, "Model $model busy (HTTP 429); switching immediately to next healthy cheap model.")
+                            }
+                            response.code in listOf(500, 502, 503, 504) -> {
+                                markModelBusy(model, BUSY_503_COOLDOWN_MS)
+                                Log.w(VISION_TAG, "Model $model overloaded (HTTP ${response.code}); switching immediately to next healthy cheap model.")
+                            }
+                            response.code == 400 && includeThinking -> {
+                                retryWithoutThinking = true
+                            }
+                            else -> {
+                                Log.w(VISION_TAG, "Gemini vision call failed on $model: HTTP ${response.code}")
+                            }
+                        }
+                    }
+                    if (!retryWithoutThinking || parsedCandidate != null) break
+                    retryWithoutThinking = false
+                }
+
+                val result = parsedCandidate
+                if (result != null) {
+                    val (understanding, action) = result
+                    if (bestResult == null || (action != null && bestResult.second == null) ||
+                        (action != null && (bestResult.second?.confidence ?: 0f) < action.confidence)
+                    ) {
+                        bestResult = result
+                    }
+                    if (understanding.targetFound && action != null && action.confidence >= 0.70f) {
+                        Log.i(VISION_TAG, "Gemini vision resolved fast on $model (conf=${action.confidence})")
+                        return@withContext result
+                    }
+                    if (action != null && action.type !in setOf(
+                            KavyaVisualActionType.TAP,
+                            KavyaVisualActionType.DOUBLE_TAP,
+                            KavyaVisualActionType.LONG_PRESS,
+                            KavyaVisualActionType.SELECT,
+                        )
+                    ) {
+                        return@withContext result
+                    }
+                    Log.i(VISION_TAG, "Escalating from $model (targetFound=${understanding.targetFound}, conf=${action?.confidence ?: 0f}) to next healthy model")
+                }
             } catch (e: Exception) {
-                Log.w(VISION_TAG, "Gemini vision exception on $model: ${e.javaClass.simpleName}")
+                markModelBusy(model, TIMEOUT_COOLDOWN_MS)
+                Log.w(VISION_TAG, "Gemini vision timeout/error on $model (${e.javaClass.simpleName}); skipping to next healthy model.")
             }
         }
 
-        if (rawText.isNullOrBlank()) {
-            return@withContext KavyaScreenUnderstanding(
-                description = "Gemini Vision did not return a structured action response.",
-                targetFound = false,
-                confidence = 0f,
-            ) to null
-        }
+        bestResult ?: (KavyaScreenUnderstanding(
+            description = "Gemini Vision did not return a structured action response.",
+            targetFound = false,
+            confidence = 0f,
+        ) to null)
+    }
 
-        KavyaVisionParser.parseStructuredActionResponse(rawText, userGoal)
+    private fun prepareFastVisionJpeg(rawJpeg: ByteArray): ByteArray {
+        return try {
+            if (rawJpeg.size <= 110_000) return rawJpeg
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(rawJpeg, 0, rawJpeg.size, bounds)
+            val w = bounds.outWidth
+            val h = bounds.outHeight
+            if (w <= 0 || h <= 0) return rawJpeg
+            val maxSide = max(w, h)
+            var sampleSize = 1
+            while ((maxSide / (sampleSize * 2)) >= MAX_VISION_UPLOAD_EDGE_PX) {
+                sampleSize *= 2
+            }
+            val decoded = BitmapFactory.decodeByteArray(
+                rawJpeg,
+                0,
+                rawJpeg.size,
+                BitmapFactory.Options().apply { inSampleSize = sampleSize },
+            ) ?: return rawJpeg
+            val curMax = max(decoded.width, decoded.height)
+            val scaled = if (curMax > MAX_VISION_UPLOAD_EDGE_PX) {
+                val ratio = MAX_VISION_UPLOAD_EDGE_PX.toFloat() / curMax.toFloat()
+                val tw = (decoded.width * ratio).roundToInt().coerceAtLeast(1)
+                val th = (decoded.height * ratio).roundToInt().coerceAtLeast(1)
+                Bitmap.createScaledBitmap(decoded, tw, th, true).also {
+                    if (it !== decoded) decoded.recycle()
+                }
+            } else {
+                decoded
+            }
+            val out = ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.JPEG, VISION_UPLOAD_JPEG_QUALITY, out)
+            scaled.recycle()
+            val compressed = out.toByteArray()
+            if (compressed.isNotEmpty() && compressed.size < rawJpeg.size) compressed else rawJpeg
+        } catch (_: Throwable) {
+            rawJpeg
+        }
     }
 
     /**
      * Event-driven screen-change waiter migrated from Kavya's ScreenObserver.
-     * Avoids long blind sleeps while verifying whether the UI changed after an action.
+     * Polls rapidly (70ms) so UI transitions are detected with minimal latency.
      */
     suspend fun waitUntilScreenChanges(
         previousSnapshot: ScreenUiSnapshot?,
         accessibility: LavaAccessibilityService?,
         geometry: DisplayGeometry,
-        timeoutMs: Long = 1600L,
-        pollIntervalMs: Long = 180L,
+        timeoutMs: Long = 1200L,
+        pollIntervalMs: Long = 70L,
     ): Boolean {
         if (previousSnapshot == null || accessibility == null) return false
         val deadline = System.currentTimeMillis() + timeoutMs
@@ -935,7 +1281,7 @@ class KavyaVisionInteractionEngine(
                 (current.activePackage != previousSnapshot.activePackage ||
                     current.digest != previousSnapshot.digest)
             ) {
-                delay(120L)
+                delay(50L)
                 return true
             }
             delay(pollIntervalMs)

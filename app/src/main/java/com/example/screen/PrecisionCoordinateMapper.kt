@@ -48,6 +48,26 @@ data class NormalizedCoordinates(
     fun isValid(): Boolean {
         return x.isFinite() && y.isFinite() && x in 0.0f..1.0f && y in 0.0f..1.0f
     }
+
+    companion object {
+        /**
+         * Accepts normalized [0.0..1.0] coordinates, and also auto-normalizes Gemini's
+         * occasional [0..1000] integer coordinate scale when both values lie in [0..1000]
+         * and at least one exceeds 1.0. Rejects negative, NaN, or out-of-range values.
+         */
+        fun fromAutoScale(rawX: Float, rawY: Float): NormalizedCoordinates? {
+            if (!rawX.isFinite() || !rawY.isFinite()) return null
+            if (rawX < 0f || rawY < 0f) return null
+            return when {
+                rawX <= 1.0f && rawY <= 1.0f -> NormalizedCoordinates(rawX, rawY)
+                rawX <= 1000.0f && rawY <= 1000.0f -> NormalizedCoordinates(
+                    x = (rawX / 1000f).coerceIn(0f, 1f),
+                    y = (rawY / 1000f).coerceIn(0f, 1f),
+                )
+                else -> null
+            }
+        }
+    }
 }
 
 /**
@@ -79,16 +99,25 @@ data class NormalizedBoundingBox(
         private const val MIN_VALID_BOX_SPAN = 0.002f
 
         /**
-         * Parses a strict [ymin, xmin, ymax, xmax] 4-value box in Kavya 0.0..1.0 space.
+         * Parses a [ymin, xmin, ymax, xmax] 4-value box in Kavya [0.0..1.0] space.
+         * Also auto-normalizes Gemini [0..1000] bounding boxes (e.g. [850, 760, 930, 880])
+         * when all 4 coordinates are within [0..1000] and any value exceeds 1.0.
          * Rejects invalid, inverted, zero-sized, or out-of-range boxes.
          */
         fun fromList(values: List<Float>?): NormalizedBoundingBox? {
             if (values == null || values.size != 4) return null
+            if (values.any { !it.isFinite() || it < 0f }) return null
+            val maxVal = values.maxOrNull() ?: return null
+            val scale = when {
+                maxVal <= 1.0f -> 1.0f
+                maxVal <= 1000.0f -> 1000.0f
+                else -> return null
+            }
             val box = NormalizedBoundingBox(
-                yMin = values[0],
-                xMin = values[1],
-                yMax = values[2],
-                xMax = values[3],
+                yMin = values[0] / scale,
+                xMin = values[1] / scale,
+                yMax = values[2] / scale,
+                xMax = values[3] / scale,
             )
             return box.takeIf { it.isValid() }
         }

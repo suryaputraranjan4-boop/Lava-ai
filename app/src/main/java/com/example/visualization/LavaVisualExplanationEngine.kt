@@ -966,22 +966,22 @@ class LavaVisualExplanationEngine(
         .build(),
 ) {
     companion object {
-        const val VISUALIZATION_MODEL_ID = "gemini-3.8-flash"
-        const val VISUALIZATION_MODEL_PATH = "models/gemini-3.8-flash"
+        const val VISUALIZATION_MODEL_ID = "gemini-3.5-flash-lite"
+        const val VISUALIZATION_MODEL_PATH = "models/gemini-3.5-flash-lite"
 
         /**
-         * Ordered pool of official, non-retired Stable GA models that support both
-         * Free Tier and Paid Tier, native multimodal vision, and structured JSON output.
+         * Ordered pool of active, non-retired, low-cost Stable GA models across independent
+         * capacity pools so busy lines (HTTP 429/503) immediately fail over cleanly.
          */
         val STABLE_FREE_TIER_MODELS: List<String> = listOf(
-            "gemini-3.8-flash",
-            "gemini-4-hydrogen",
             "gemini-3.5-flash-lite",
+            "gemini-4-hydrogen",
+            "gemini-3.8-flash",
         )
 
         private val MODELS_WITH_THINKING_LEVEL = setOf(
-            "gemini-3.8-flash",
             "gemini-4-hydrogen",
+            "gemini-3.8-flash",
         )
 
         private const val MAX_IMAGE_LONG_EDGE_PX = 1024
@@ -1190,7 +1190,9 @@ class LavaVisualExplanationEngine(
             put("maxOutputTokens", 4096)
             put("responseMimeType", "application/json")
             if (includeThinkingConfig) {
-                put("thinkingConfig", JSONObject().put("thinkingLevel", "low"))
+                put("thinkingConfig", JSONObject().put("thinkingLevel", "minimal"))
+            } else if (modelId == "gemini-3.5-flash-lite") {
+                put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
             }
         }
 

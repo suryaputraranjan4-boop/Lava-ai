@@ -899,6 +899,7 @@ private fun LavaRootApp(
                         onSetContinuousListening = viewModel::setContinuousListening,
                         onSetVoiceRepliesEnabled = viewModel::setVoiceRepliesEnabled,
                         onSetScreenIntervalMs = viewModel::setScreenIntervalMs,
+                        onSetWaitingOperationIntervalMs = viewModel::setWaitingOperationIntervalMs,
                         onRefreshApps = viewModel::refreshInstalledApps,
                         onLaunchApp = { app ->
                             viewModel.executeDirectCommand(

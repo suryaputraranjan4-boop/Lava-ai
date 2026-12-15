@@ -71,6 +71,7 @@ fun AppsAndSettingsScreen(
     onSetContinuousListening: (Boolean) -> Unit,
     onSetVoiceRepliesEnabled: (Boolean) -> Unit,
     onSetScreenIntervalMs: (Long) -> Unit,
+    onSetWaitingOperationIntervalMs: (Long) -> Unit = {},
     onRefreshApps: () -> Unit,
     onLaunchApp: (InstalledAppInfo) -> Unit,
     modifier: Modifier = Modifier,
@@ -281,7 +282,7 @@ fun AppsAndSettingsScreen(
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Text(
-                                text = "Screen Frame Cadence",
+                                text = "Normal Execution Interval",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = colorScheme.onSurface,
                             )
@@ -297,6 +298,58 @@ fun AppsAndSettingsScreen(
                             valueRange = 1000f..5000f,
                             steps = 7,
                             modifier = Modifier.testTag("screen_cadence_slider"),
+                        )
+                        Text(
+                            text = "Screen inspection cadence during active step execution (1s–5s).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colorScheme.onSurfaceVariant,
+                        )
+
+                        Spacer(modifier = Modifier.height(12.dp))
+                        val waitingIntervalSec = uiState.preferences.waitingOperationIntervalMs / 1000f
+                        Row(
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = "Waiting Operation Interval",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = colorScheme.onSurface,
+                            )
+                            Text(
+                                text = "${"%.0f".format(waitingIntervalSec)}s",
+                                style = LavaMonoLabelStyle,
+                                color = extended.bargeInAmber,
+                            )
+                        }
+                        Slider(
+                            value = uiState.preferences.waitingOperationIntervalMs.toFloat(),
+                            onValueChange = { raw ->
+                                val snappedMs = ((raw / 1000f).roundToInt() * 1000L).coerceIn(2000L, 30000L)
+                                onSetWaitingOperationIntervalMs(snappedMs)
+                            },
+                            valueRange = 2000f..30000f,
+                            steps = 27,
+                            modifier = Modifier.testTag("waiting_operation_interval_slider"),
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            listOf(3000L, 5000L, 10000L, 15000L, 30000L).forEach { presetMs ->
+                                FilterChip(
+                                    selected = uiState.preferences.waitingOperationIntervalMs == presetMs,
+                                    onClick = { onSetWaitingOperationIntervalMs(presetMs) },
+                                    label = { Text("${presetMs / 1000L}s") },
+                                    modifier = Modifier.testTag("waiting_interval_chip_${presetMs / 1000L}s"),
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "Independent check cadence while waiting for downloads, installs, uploads, or AI generation (default 5s).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colorScheme.onSurfaceVariant,
                         )
                     }
                 }

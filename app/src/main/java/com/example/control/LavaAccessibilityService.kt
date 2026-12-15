@@ -124,6 +124,7 @@ data class DirectAccessibilityMatch(
     val matchedIndex: Int? = null,
     val matchedSelectorId: String? = null,
     val score: Int = 0,
+    val confidence: Float = 0f,
     val reason: String = "",
     val staleSelectorIds: List<String> = emptyList(),
 )
@@ -145,6 +146,7 @@ data class ResolvedAccessibilityNodeResult(
     val matchedSelectorId: String? = null,
     val staleSelectorIds: List<String> = emptyList(),
     val score: Int = 0,
+    val confidence: Float = 0f,
     val reason: String = "",
 )
 
@@ -330,13 +332,53 @@ object AccessibilityUiMatcher {
             )
         }
 
+        val confidence = computeConfidenceFromScore(best.second, best.first, normalizedQuery, isSearchIntent)
         return DirectAccessibilityMatch(
             status = AccessibilityLookupStatus.UNIQUE_VERIFIED,
             element = best.first,
             matchedIndex = best.first.index,
             score = best.second,
-            reason = "Unique Accessibility target verified (score=${best.second}, label=${best.first.displayLabel ?: best.first.viewIdResourceName ?: "control"}).",
+            confidence = confidence,
+            reason = "Unique Accessibility target verified (score=${best.second}, conf=${String.format(Locale.US, "%.2f", confidence)}, label=${best.first.displayLabel ?: best.first.viewIdResourceName ?: "control"}).",
         )
+    }
+
+    /**
+     * Computes an honest [0.0..1.0] confidence score for an Accessibility match so weak partial
+     * matches or non-clickable wrappers never short-circuit Level 1 and instead fall through to
+     * UI Memory -> OpenCV -> Screen OCR -> Gemini Vision.
+     */
+    fun computeConfidenceFromScore(
+        score: Int,
+        element: UiElementSnapshot,
+        normalizedQuery: String,
+        isSearchIntent: Boolean = false,
+    ): Float {
+        val text = element.text?.trim()?.lowercase(Locale.US).orEmpty()
+        val desc = element.contentDescription?.trim()?.lowercase(Locale.US).orEmpty()
+        val hint = element.hintText?.trim()?.lowercase(Locale.US).orEmpty()
+        val resId = element.viewIdResourceName?.substringAfterLast('/')?.lowercase(Locale.US).orEmpty()
+
+        val exactLabelMatch = normalizedQuery.isNotEmpty() &&
+            (text == normalizedQuery || desc == normalizedQuery || hint == normalizedQuery)
+        val exactIdMatch = normalizedQuery.isNotEmpty() && resId == normalizedQuery
+        val interactive = element.isClickable || element.parentClickable || element.isEditable || element.isCheckable
+
+        var conf = when {
+            exactLabelMatch && interactive -> 0.96f
+            exactLabelMatch -> 0.84f
+            isSearchIntent && isSearchElement(element) && interactive -> 0.92f
+            exactIdMatch && interactive -> 0.88f
+            score >= 135 && interactive -> 0.90f
+            score >= 115 && interactive -> 0.82f
+            score >= 100 && interactive -> 0.74f
+            score >= 115 -> 0.72f
+            else -> 0.60f
+        }
+        if (element.isAdOrSponsored && !normalizedQuery.contains("ad") && !normalizedQuery.contains("sponsor")) {
+            conf -= 0.25f
+        }
+        return conf.coerceIn(0.20f, 0.99f)
     }
 
     /**
@@ -543,6 +585,8 @@ object AccessibilityUiMatcher {
         val staleSelectorIds = ArrayList<String>()
 
         // 1. Lava Learning UI hint — strictly revalidated against live Accessibility hierarchy.
+        //    Only trust learned snap when no explicit visual bounding box contradicts it or when
+        //    the live element is reasonably near the visual point.
         if (normalizedTarget != null && !activePackage.isNullOrBlank() && learnedSelectors.isNotEmpty()) {
             val relevantLearned = learnedSelectors.filter { sel ->
                 sel.appPackage == activePackage && (
@@ -556,31 +600,54 @@ object AccessibilityUiMatcher {
                 }
                 if (liveMatches.size == 1) {
                     val live = liveMatches.first()
-                    val (cx, cy) = clampPointToDisplay(live.centerX, live.centerY, widthPx, heightPx)
-                    return UiSelectionDecision(
-                        pixelX = cx,
-                        pixelY = cy,
-                        wasRefinedByUiBounds = (cx != clampedX || cy != clampedY),
-                        selectedIndex = live.index,
-                        matchedLabel = live.displayLabel,
-                        isSearchControl = isSearchElement(live) || sel.isSearchControl,
-                        usedLearnedSelectorId = sel.id,
-                    )
+                    val drift = hypot((live.centerX - clampedX).toDouble(), (live.centerY - clampedY).toDouble()).toFloat()
+                    val boxCompatible = visualBoxBounds == null ||
+                        overlapFraction(live, visualBoxBounds) >= 0.25f ||
+                        drift <= maxDim * 0.22f
+                    if (boxCompatible) {
+                        val (cx, cy) = clampPointToDisplay(live.centerX, live.centerY, widthPx, heightPx)
+                        return UiSelectionDecision(
+                            pixelX = cx,
+                            pixelY = cy,
+                            wasRefinedByUiBounds = (cx != clampedX || cy != clampedY),
+                            selectedIndex = live.index,
+                            matchedLabel = live.displayLabel,
+                            isSearchControl = isSearchElement(live) || sel.isSearchControl,
+                            usedLearnedSelectorId = sel.id,
+                        )
+                    }
                 } else if (liveMatches.isEmpty()) {
                     staleSelectorIds.add(sel.id)
                 }
             }
         }
 
-        // 2. Kavya Direct Visual-to-Accessibility Lock: check if AI's visual coordinate (or box center)
-        //    directly encloses a non-giant interactive Accessibility element.
+        // 2. Kavya Direct Visual-to-Accessibility Lock: check if AI/OCR visual coordinate directly
+        //    encloses a compact, non-giant interactive Accessibility element without pulling the tap
+        //    off-target onto a wide unlabeled row/card container.
         val directHit = findInteractiveNodeAt(clampedX, clampedY, widthPx, heightPx, scopedCandidates)
         if (directHit != null) {
+            val directScore = if (normalizedTarget != null) {
+                scoreKavyaCandidate(directHit, normalizedTarget, isSearchIntent, widthPx, heightPx)
+            } else {
+                60
+            }
             val directMatchesLabel = normalizedTarget == null ||
-                scoreKavyaCandidate(directHit, normalizedTarget, isSearchIntent, widthPx, heightPx) >= 45 ||
+                directScore >= 45 ||
                 directHit.displayLabel.isNullOrBlank()
 
-            if (directMatchesLabel) {
+            val snapDriftPx = hypot(
+                (directHit.centerX - clampedX).toDouble(),
+                (directHit.centerY - clampedY).toDouble(),
+            ).toFloat()
+            val maxSafeDirectDriftPx = minOf(widthPx, heightPx) * 0.14f
+            val isWideUnlabeledWrapper = directHit.displayLabel.isNullOrBlank() &&
+                (directHit.width > widthPx * 0.42f || directHit.height > heightPx * 0.22f)
+            val isWideCardContainer = directHit.width > widthPx * 0.68f && directHit.height > heightPx * 0.20f
+
+            if (directMatchesLabel && !isWideUnlabeledWrapper && !isWideCardContainer &&
+                (snapDriftPx <= maxSafeDirectDriftPx || directScore >= 105)
+            ) {
                 val (cx, cy) = clampPointToDisplay(directHit.centerX, directHit.centerY, widthPx, heightPx)
                 return UiSelectionDecision(
                     pixelX = cx,
@@ -594,21 +661,29 @@ object AccessibilityUiMatcher {
             }
         }
 
-        // 3. Bounding-Box Overlap Lock: if AI supplied a validated box_2d, prefer the best non-giant
-        //    interactive node overlapping the box when label matches.
+        // 3. Bounding-Box Overlap Lock: if AI/OCR supplied a tight box_2d, ONLY snap onto a compact
+        //    interactive Accessibility node whose size is comparable to the visual box (never a huge
+        //    wrapping card whose center is far away from the button!).
         if (visualBoxBounds != null && visualBoxBounds.width() > 0 && visualBoxBounds.height() > 0) {
+            val visualBoxArea = (visualBoxBounds.width().toLong() * visualBoxBounds.height().toLong()).coerceAtLeast(1L)
             val boxOverlaps = scopedCandidates
                 .asSequence()
-                .filter { !it.isGiantContainer(widthPx, heightPx) && overlapFraction(it, visualBoxBounds) >= 0.35f }
+                .filter { cand ->
+                    !cand.isGiantContainer(widthPx, heightPx) &&
+                        cand.width <= widthPx * 0.68f &&
+                        cand.height <= heightPx * 0.25f &&
+                        cand.area <= visualBoxArea * 4L &&
+                        overlapFraction(cand, visualBoxBounds) >= 0.40f
+                }
                 .map { cand ->
                     val labelScore = if (normalizedTarget != null) {
                         scoreKavyaCandidate(cand, normalizedTarget, isSearchIntent, widthPx, heightPx)
                     } else {
                         50
                     }
-                    Triple(cand, labelScore, overlapFraction(cand, visualBoxBounds))
+                    Triple(cand, labelScore, iouFraction(cand, visualBoxBounds))
                 }
-                .filter { (_, score, _) -> normalizedTarget == null || score >= 45 }
+                .filter { (_, score, iou) -> (normalizedTarget == null || score >= 45) && iou >= 0.25f }
                 .sortedWith(compareByDescending<Triple<UiElementSnapshot, Int, Float>> { it.second }.thenByDescending { it.third })
                 .toList()
 
@@ -896,6 +971,18 @@ object AccessibilityUiMatcher {
         return interArea.toFloat() / denom.toFloat()
     }
 
+    private fun iouFraction(elem: UiElementSnapshot, rect: Rect): Float {
+        val interLeft = maxOf(elem.left, rect.left)
+        val interTop = maxOf(elem.top, rect.top)
+        val interRight = minOf(elem.right, rect.right)
+        val interBottom = minOf(elem.bottom, rect.bottom)
+        if (interRight <= interLeft || interBottom <= interTop) return 0f
+        val interArea = (interRight - interLeft).toLong() * (interBottom - interTop).toLong()
+        val rectArea = rect.width().toLong() * rect.height().toLong()
+        val union = (elem.area + rectArea - interArea).coerceAtLeast(1L)
+        return interArea.toFloat() / union.toFloat()
+    }
+
     private fun boundsOverlapSignificantly(a: UiElementSnapshot, b: UiElementSnapshot): Boolean {
         val interLeft = maxOf(a.left, b.left)
         val interTop = maxOf(a.top, b.top)
@@ -973,6 +1060,16 @@ class LavaAccessibilityService : AccessibilityService() {
 
             if (node.isScrollable && clipped.width() > geometry.widthPx / 3 && clipped.height() > geometry.heightPx / 5) {
                 if (scrollableBounds.size < 4) scrollableBounds.add(clipped)
+            }
+
+            val stateBits = (if (node.isFocused) 1 else 0) or
+                (if (node.isSelected) 2 else 0) or
+                (if (node.isChecked) 4 else 0) or
+                (if (node.isEditable) 8 else 0)
+            if (stateBits != 0) {
+                hash = 31 * hash + stateBits
+                hash = 31 * hash + (clipped.top / 12)
+                hash = 31 * hash + (clipped.left / 12)
             }
 
             val label = node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
@@ -1240,6 +1337,7 @@ class LavaAccessibilityService : AccessibilityService() {
             matchedSelectorId = match.matchedSelectorId,
             staleSelectorIds = match.staleSelectorIds,
             score = match.score,
+            confidence = match.confidence,
             reason = match.reason,
         )
     }
