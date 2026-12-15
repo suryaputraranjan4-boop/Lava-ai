@@ -2,6 +2,7 @@ package com.example.execution
 
 import com.example.control.UiElementSnapshot
 import com.example.model.InstalledAppInfo
+import com.example.model.LavaCommand
 import com.example.model.ScrollDirection
 import com.example.screen.PixelBounds
 import com.example.screen.RecognitionLevel
@@ -135,6 +136,7 @@ enum class ExecutionGoalStatus {
 
 enum class DirectRouteKind {
     ANDROID_APP_LAUNCH_INTENT,
+    ANDROID_IN_APP_SEARCH_INTENT,
     ACTION_VIEW_URL,
     ACTION_VIEW_SEARCH_URL,
     APP_DEEP_LINK,
@@ -309,9 +311,16 @@ object UniversalSemanticClassifier {
             return SemanticUiRole.TEXT_INPUT
         }
 
-        // Non-editable clickable URL/search containers (e.g. collapsed browser URL bar or search pill).
+        // Non-editable clickable URL/search containers (e.g. collapsed browser URL bar, toolbar menu_search icon, or Search tab/pill).
         if (element.isClickable && addressTokens.any { combined.contains(it) }) {
             return SemanticUiRole.ADDRESS_INPUT
+        }
+        if ((element.isClickable || element.parentClickable) &&
+            searchTokens.any { token ->
+                id.contains(token) || hint.contains(token) || text == token || desc == token || desc.startsWith("$token ")
+            }
+        ) {
+            return SemanticUiRole.SEARCH_INPUT
         }
         if ((element.isClickable || element.parentClickable) && sendTokens.any { token ->
                 id == token || id.contains(token) || text == token || desc == token || desc.startsWith("$token ")
@@ -333,9 +342,6 @@ object UniversalSemanticClassifier {
         }
         if (cls.contains("tabwidget") || cls.contains("tablayout") || id.contains("tab") && element.isClickable) {
             return SemanticUiRole.TAB
-        }
-        if (element.isClickable && searchTokens.any { combined.contains(it) } && (id.contains("bar") || id.contains("box") || id.contains("plate") || hint.contains("search"))) {
-            return SemanticUiRole.SEARCH_INPUT
         }
         if (cls.contains("button") || (element.isClickable && !element.isScrollable && element.height in 24..220 && element.width in 24..720)) {
             return SemanticUiRole.BUTTON
@@ -378,6 +384,10 @@ object UniversalCommandRouter {
 
     fun parseCommand(rawCommand: String): StructuredCommandIntent {
         val clean = rawCommand.trim()
+            .replace(Regex("""^(?:(?:hey|ok|okay|hi)\s+lava|lava)\s*[,:\-]?\s*""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""^(?:can\s+you|could\s+you|would\s+you|will\s+you)\s+(?:please\s+)?""", RegexOption.IGNORE_CASE), "")
+            .trimEnd('?')
+            .trim()
         val lower = clean.lowercase(Locale.US)
         if (clean.isEmpty()) {
             return StructuredCommandIntent(originalCommand = rawCommand, mainIntent = UniversalIntent.GENERAL_AI)
@@ -591,45 +601,147 @@ object UniversalCommandRouter {
     }
 
     private fun parseSearchCommand(clean: String): StructuredCommandIntent? {
+        // Hinglish multi-clause: "<App> kholo/open karo aur <Query> search karo"
+        val hiOpenAndSearch = Regex(
+            """^([A-Za-z0-9\s]{2,32}?)\s+(?:kholo|khol\s+do|open\s+karo|chalu\s+karo)\s+(?:aur|and|phir|fir|then)\s+(.+?)\s+(?:search|find|dhoondh|dhundh)\s*(?:karo|kar\s+do)?$""",
+            RegexOption.IGNORE_CASE,
+        ).matchEntire(clean)
+        if (hiOpenAndSearch != null) {
+            val app = cleanAppNameQuery(hiOpenAndSearch.groupValues[1])
+            val query = hiOpenAndSearch.groupValues[2].trim().trimEnd('.', '!')
+            return buildSearchIntent(clean, app, query)
+        }
+
         // Hinglish: "<App> par/pe/mein <Query> search karo"
         val hiAppSearch = Regex(
-            """^([A-Za-z0-9\s]{2,28}?)\s+(?:par|pe|mein|me)\s+(.+?)\s+(?:search|find|dhoondh|dhundh)\s*(?:karo|kar\s+do)?$""",
+            """^([A-Za-z0-9\s]{2,32}?)\s+(?:par|pe|mein|me)\s+(.+?)\s+(?:search|find|dhoondh|dhundh)\s*(?:karo|kar\s+do)?$""",
             RegexOption.IGNORE_CASE,
         ).matchEntire(clean)
         if (hiAppSearch != null) {
-            val app = hiAppSearch.groupValues[1].trim()
-            val query = hiAppSearch.groupValues[2].trim()
+            val app = cleanAppNameQuery(hiAppSearch.groupValues[1])
+            val query = hiAppSearch.groupValues[2].trim().trimEnd('.', '!')
+            return buildSearchIntent(clean, app, query)
+        }
+
+        // Hinglish reversed: "<App> par/pe/mein search karo <Query>"
+        val hiAppSearchAfter = Regex(
+            """^([A-Za-z0-9\s]{2,32}?)\s+(?:par|pe|mein|me)\s+(?:search|find)\s+(?:karo|kar\s+do)\s+(.+)$""",
+            RegexOption.IGNORE_CASE,
+        ).matchEntire(clean)
+        if (hiAppSearchAfter != null) {
+            val app = cleanAppNameQuery(hiAppSearchAfter.groupValues[1])
+            val query = hiAppSearchAfter.groupValues[2].trim().trimEnd('.', '!')
+            return buildSearchIntent(clean, app, query)
+        }
+
+        // English: "Open <App> and/then/, search <Query>"
+        val enOpenAndSearch = Regex(
+            """^(?:please\s+)?(?:open|launch)\s+([A-Za-z0-9\s]{2,32}?)(?:\s+(?:and|then)\s+|\s*,\s*)(?:search|find)\s+(?:for\s+)?(.+)$""",
+            RegexOption.IGNORE_CASE,
+        ).matchEntire(clean)
+        if (enOpenAndSearch != null) {
+            val app = cleanAppNameQuery(enOpenAndSearch.groupValues[1])
+            val query = enOpenAndSearch.groupValues[2].trim().trimEnd('.', '!')
             return buildSearchIntent(clean, app, query)
         }
 
         // English: "Search <Query> on/in <App>"
         val enAppSearch = Regex(
-            """^(?:please\s+)?search\s+(?:for\s+)?(.+?)\s+(?:on|in)\s+([A-Za-z0-9\s]{2,28})$""",
+            """^(?:please\s+)?(?:search|find)\s+(?:for\s+)?(.+?)\s+(?:on|in)\s+([A-Za-z0-9\s]{2,32})$""",
             RegexOption.IGNORE_CASE,
         ).matchEntire(clean)
         if (enAppSearch != null) {
             val query = enAppSearch.groupValues[1].trim()
-            val app = enAppSearch.groupValues[2].trim().trimEnd('.', '!')
-            return buildSearchIntent(clean, app, query)
-        }
-
-        // English: "Open <App> and search <Query>"
-        val enOpenAndSearch = Regex(
-            """^(?:please\s+)?open\s+([A-Za-z0-9\s]{2,28}?)\s+and\s+search\s+(?:for\s+)?(.+)$""",
-            RegexOption.IGNORE_CASE,
-        ).matchEntire(clean)
-        if (enOpenAndSearch != null) {
-            val app = enOpenAndSearch.groupValues[1].trim()
-            val query = enOpenAndSearch.groupValues[2].trim().trimEnd('.', '!')
+            val app = cleanAppNameQuery(enAppSearch.groupValues[2])
             return buildSearchIntent(clean, app, query)
         }
 
         return null
     }
 
+    private fun cleanAppNameQuery(raw: String): String {
+        return raw.trim()
+            .trimEnd('.', '!', ',')
+            .replace(Regex("""^(?:the\s+)""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""\s+(?:app|application)$""", RegexOption.IGNORE_CASE), "")
+            .trim()
+    }
+
+    fun isBrowserAppQueryOrPackage(appQueryOrPackage: String?): Boolean {
+        val low = appQueryOrPackage?.trim()?.lowercase(Locale.US).orEmpty()
+        if (low.isEmpty()) return false
+        return low.contains("chrome") ||
+            low.contains("browser") ||
+            low.contains("firefox") ||
+            low.contains("edge") ||
+            low.contains("emmx") ||
+            low.contains("brave") ||
+            low.contains("opera") ||
+            low.contains("sbrowser") ||
+            low.contains("duckduckgo")
+    }
+
+    /**
+     * Prevents an AI tool call from opening Chrome/any browser when the user's latest command
+     * explicitly asked for an installed non-browser native app (e.g. YouTube, Spotify, Amazon).
+     * Works universally across all installed apps without hardcoding app-specific rules.
+     */
+    fun guardAgainstUnrequestedBrowserRedirect(
+        command: LavaCommand,
+        lastUserText: String?,
+        installedApps: List<InstalledAppInfo>,
+    ): LavaCommand {
+        if (command !is LavaCommand.OpenApp) return command
+        val targetsBrowser = isBrowserAppQueryOrPackage(command.packageName) ||
+            isBrowserAppQueryOrPackage(command.appLabel)
+        if (!targetsBrowser) return command
+
+        val userText = lastUserText?.trim().orEmpty()
+        if (userText.isEmpty()) return command
+
+        val parsed = parseCommand(userText)
+        if (parsed.mainIntent == UniversalIntent.WEB_SEARCH || isBrowserAppQueryOrPackage(parsed.targetAppQuery)) {
+            return command
+        }
+
+        // 1. If the structured parser already extracted an explicit non-browser app destination, enforce it.
+        if (parsed.explicitDestinationRequested && !parsed.targetAppQuery.isNullOrBlank()) {
+            val resolved = DirectActionResolver.resolveUniqueApp(parsed.targetAppQuery, installedApps)
+            if (resolved != null && !isBrowserAppQueryOrPackage(resolved.packageName) && !isBrowserAppQueryOrPackage(resolved.label)) {
+                return LavaCommand.OpenApp(
+                    packageName = resolved.packageName,
+                    appLabel = resolved.label,
+                )
+            }
+        }
+
+        // 2. Fallback for casual spoken sentences where the user explicitly named an installed
+        //    non-browser app without mentioning any browser.
+        val userLow = userText.lowercase(Locale.US)
+        if (isBrowserAppQueryOrPackage(userLow)) return command
+
+        val matchedNativeApps = installedApps.filter { app ->
+            val label = app.label.trim()
+            if (label.length < 3) return@filter false
+            if (isBrowserAppQueryOrPackage(app.packageName) || isBrowserAppQueryOrPackage(label)) return@filter false
+            Regex("""\b${Regex.escape(label.lowercase(Locale.US))}\b""").containsMatchIn(userLow)
+        }.distinctBy { it.packageName }
+
+        if (matchedNativeApps.size == 1) {
+            val nativeApp = matchedNativeApps.first()
+            return LavaCommand.OpenApp(
+                packageName = nativeApp.packageName,
+                appLabel = nativeApp.label,
+            )
+        }
+
+        return command
+    }
+
     private fun buildSearchIntent(clean: String, appQuery: String, searchQuery: String): StructuredCommandIntent {
-        val appLow = appQuery.lowercase(Locale.US)
-        val isBrowser = appLow.contains("chrome") || appLow.contains("browser") || appLow.contains("firefox") || appLow.contains("edge") || appLow.contains("brave")
+        val normalizedApp = cleanAppNameQuery(appQuery)
+        val appLow = normalizedApp.lowercase(Locale.US)
+        val isBrowser = isBrowserAppQueryOrPackage(appLow)
         val isSettings = appLow == "settings"
         val intent = when {
             isSettings -> UniversalIntent.SETTINGS_SEARCH
@@ -640,10 +752,10 @@ object UniversalCommandRouter {
         return StructuredCommandIntent(
             originalCommand = clean,
             mainIntent = intent,
-            targetAppQuery = appQuery,
+            targetAppQuery = normalizedApp,
             searchQuery = searchQuery,
             targetRole = role,
-            desiredOutcome = "Search \"$searchQuery\" in $appQuery",
+            desiredOutcome = "Search \"$searchQuery\" inside $normalizedApp",
             explicitDestinationRequested = true,
         )
     }
@@ -653,7 +765,7 @@ object UniversalCommandRouter {
         val hi = Regex("""^([A-Za-z0-9][A-Za-z0-9\s._-]{1,32}?)\s+(?:kholo|khol\s+do|open\s+karo|chalu\s+karo)$""", RegexOption.IGNORE_CASE)
             .matchEntire(clean)
         if (hi != null) {
-            val app = hi.groupValues[1].trim()
+            val app = cleanAppNameQuery(hi.groupValues[1])
             return StructuredCommandIntent(
                 originalCommand = clean,
                 mainIntent = UniversalIntent.OPEN_APP,
@@ -666,7 +778,7 @@ object UniversalCommandRouter {
         val en = Regex("""^(?:please\s+)?(?:open|launch|start)\s+([A-Za-z0-9][A-Za-z0-9\s._-]{1,32})$""", RegexOption.IGNORE_CASE)
             .matchEntire(clean)
         if (en != null) {
-            val app = en.groupValues[1].trim().trimEnd('.', '!')
+            val app = cleanAppNameQuery(en.groupValues[1])
             if (!app.contains(" and ", ignoreCase = true) && !app.contains(" with ", ignoreCase = true)) {
                 return StructuredCommandIntent(
                     originalCommand = clean,
@@ -1011,43 +1123,44 @@ object DirectActionResolver {
             )
         }
 
-        // 4. Direct Search URL route for WEB_SEARCH or YouTube APP_SEARCH (evaluated at search step!)
+        // 4. Direct Search routes (strictly separated: browser WEB_SEARCH vs native app APP_SEARCH)
         if ((goal.intent == UniversalIntent.WEB_SEARCH || goal.intent == UniversalIntent.APP_SEARCH) &&
             goal.actionType == UniversalActionType.TYPE &&
             !goal.inputText.isNullOrBlank()
         ) {
-            if (isAllowed(DirectRouteKind.ACTION_VIEW_SEARCH_URL)) {
-                val app = resolveUniqueApp(goal.targetAppPackage ?: goal.targetAppQuery, context.installedApps)
-                val appLow = (app?.label ?: goal.targetAppQuery).orEmpty().lowercase(Locale.US)
-                val pkgLow = app?.packageName.orEmpty().lowercase(Locale.US)
-                val encoded = URLEncoder.encode(goal.inputText.trim(), "UTF-8")
+            val app = resolveUniqueApp(goal.targetAppPackage ?: goal.targetAppQuery, context.installedApps)
 
-                when {
-                    // Explicit browser destination: open Google search URL scoped directly to that browser package
-                    goal.intent == UniversalIntent.WEB_SEARCH && app != null -> {
-                        return DirectRouteDecision(
-                            supported = true,
-                            routeKind = DirectRouteKind.ACTION_VIEW_SEARCH_URL,
-                            targetPackage = app.packageName,
-                            uriString = "https://www.google.com/search?q=$encoded",
-                            verificationExpectation = "Search results page visible in ${app.packageName}",
-                            reason = "Direct browser search URL scoped strictly to ${app.packageName}.",
-                        )
-                    }
-                    // Explicit YouTube destination (never switched when user asked for Chrome!)
-                    goal.intent == UniversalIntent.APP_SEARCH &&
-                        (pkgLow == "com.google.android.youtube" || appLow == "youtube") &&
-                        app != null -> {
-                        return DirectRouteDecision(
-                            supported = true,
-                            routeKind = DirectRouteKind.ACTION_VIEW_SEARCH_URL,
-                            targetPackage = app.packageName,
-                            uriString = "https://www.youtube.com/results?search_query=$encoded",
-                            verificationExpectation = "YouTube search results visible in ${app.packageName}",
-                            reason = "Direct YouTube search deep link scoped to ${app.packageName}.",
-                        )
-                    }
-                }
+            // 4a. Explicit browser destination ONLY -> direct Google search URL scoped strictly to that browser package
+            if (goal.intent == UniversalIntent.WEB_SEARCH &&
+                app != null &&
+                isAllowed(DirectRouteKind.ACTION_VIEW_SEARCH_URL)
+            ) {
+                val encoded = URLEncoder.encode(goal.inputText.trim(), "UTF-8")
+                return DirectRouteDecision(
+                    supported = true,
+                    routeKind = DirectRouteKind.ACTION_VIEW_SEARCH_URL,
+                    targetPackage = app.packageName,
+                    uriString = "https://www.google.com/search?q=$encoded",
+                    verificationExpectation = "Search results page visible in ${app.packageName}",
+                    reason = "Direct browser search URL scoped strictly to ${app.packageName}.",
+                )
+            }
+
+            // 4b. Native non-browser app destination (YouTube, Spotify, Amazon, Play Store, etc.):
+            //     NEVER open Chrome or an https:// web URL! Try native Android ACTION_SEARCH scoped strictly
+            //     to the installed app package; if unsupported by that app, fall back to in-app UI search inside the app.
+            if (goal.intent == UniversalIntent.APP_SEARCH &&
+                app != null &&
+                !UniversalCommandRouter.isBrowserAppQueryOrPackage(app.packageName) &&
+                isAllowed(DirectRouteKind.ANDROID_IN_APP_SEARCH_INTENT)
+            ) {
+                return DirectRouteDecision(
+                    supported = true,
+                    routeKind = DirectRouteKind.ANDROID_IN_APP_SEARCH_INTENT,
+                    targetPackage = app.packageName,
+                    verificationExpectation = "In-app search for \"${goal.inputText.trim()}\" verified inside ${app.packageName}",
+                    reason = "Direct Android ACTION_SEARCH intent scoped strictly to native app ${app.packageName} (never opens browser).",
+                )
             }
         }
 
@@ -1081,7 +1194,12 @@ object DirectActionResolver {
     }
 
     fun resolveUniqueApp(query: String?, installedApps: List<InstalledAppInfo>): InstalledAppInfo? {
-        val norm = query?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() } ?: return null
+        val norm = query?.trim()
+            ?.replace(Regex("""\s+(?:app|application)$""", RegexOption.IGNORE_CASE), "")
+            ?.trim()
+            ?.lowercase(Locale.US)
+            ?.takeIf { it.isNotEmpty() }
+            ?: return null
         // 1. Exact package match
         installedApps.firstOrNull { it.packageName.equals(norm, ignoreCase = true) }?.let { return it }
         // 2. Exact label match

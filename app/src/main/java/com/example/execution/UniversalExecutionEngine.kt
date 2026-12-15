@@ -288,8 +288,10 @@ class UniversalExecutionCoordinator(
                             verification = directVerification,
                         )
 
-                        // If a direct search URL already loaded verified results, skip redundant dependent SUBMIT step.
-                        if (routeDecision.routeKind == DirectRouteKind.ACTION_VIEW_SEARCH_URL &&
+                        // If a direct search route (browser search URL or native in-app ACTION_SEARCH) already loaded verified results,
+                        // skip the redundant dependent SUBMIT step.
+                        if ((routeDecision.routeKind == DirectRouteKind.ACTION_VIEW_SEARCH_URL ||
+                                routeDecision.routeKind == DirectRouteKind.ANDROID_IN_APP_SEARCH_INTENT) &&
                             currentGoal.actionType == UniversalActionType.TYPE
                         ) {
                             markDependentSubmitSkipped(goals, currentGoal.id)

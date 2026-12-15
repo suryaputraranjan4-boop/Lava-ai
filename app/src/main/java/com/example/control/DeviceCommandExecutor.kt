@@ -1,5 +1,6 @@
 package com.example.control
 
+import android.app.SearchManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -27,6 +28,7 @@ import com.example.execution.SemanticUiRole
 import com.example.execution.StepVerificationEngine
 import com.example.execution.UiStepActionExecutor
 import com.example.execution.UniversalActionType
+import com.example.execution.UniversalCommandRouter
 import com.example.execution.UniversalExecutionCoordinator
 import com.example.execution.VerificationResult
 import com.example.execution.VerificationStatus
@@ -1908,7 +1910,9 @@ class DeviceCommandExecutor(
                 setPackage(targetPackage)
             }
         }
-        val canResolve = viewIntent.resolveActivity(context.packageManager) != null
+        val resolvedComponent = viewIntent.resolveActivity(context.packageManager)
+        val canResolve = resolvedComponent != null &&
+            (targetPackage.isNullOrBlank() || resolvedComponent.packageName == targetPackage)
         if (!canResolve) {
             return ActionResult(
                 dispatched = false,
@@ -1950,6 +1954,98 @@ class DeviceCommandExecutor(
             ) to VerificationResult(
                 status = VerificationStatus.FAILED,
                 summary = "Failed launching $url: ${e.localizedMessage ?: "unknown"}",
+            )
+        }
+    }
+
+    /**
+     * Dispatches Android's native [Intent.ACTION_SEARCH] strictly scoped to a non-browser native app
+     * ([targetPackage]). Never opens a web URL or falls through to Chrome/any browser. If the app does
+     * not natively resolve [Intent.ACTION_SEARCH] inside [targetPackage], returns FAILED so the
+     * coordinator cleanly falls back to in-app UI search inside the already-open native app.
+     */
+    suspend fun executeInAppSearchDirect(
+        query: String,
+        targetPackage: String,
+        accessibility: LavaAccessibilityService?,
+        geometry: DisplayGeometry,
+    ): Pair<ActionResult, VerificationResult> {
+        val cleanQuery = query.trim()
+        if (cleanQuery.isEmpty() || targetPackage.isBlank() || UniversalCommandRouter.isBrowserAppQueryOrPackage(targetPackage)) {
+            return ActionResult(
+                dispatched = false,
+                executionMethod = ExecutionMethod.DIRECT,
+                actionType = UniversalActionType.TYPE,
+                detail = "Native in-app search requires a non-browser target package and query.",
+                errorReason = "Invalid native in-app search target",
+                targetPackage = targetPackage,
+            ) to VerificationResult(
+                status = VerificationStatus.FAILED,
+                summary = "Native in-app search not applicable for $targetPackage.",
+            )
+        }
+
+        val beforeSnap = accessibility?.captureScreenStateSnapshot(geometry)
+        val searchIntent = Intent(Intent.ACTION_SEARCH).apply {
+            setPackage(targetPackage)
+            putExtra(SearchManager.QUERY, cleanQuery)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val resolved = searchIntent.resolveActivity(context.packageManager)
+        if (resolved == null || resolved.packageName != targetPackage) {
+            return ActionResult(
+                dispatched = false,
+                executionMethod = ExecutionMethod.DIRECT,
+                actionType = UniversalActionType.TYPE,
+                detail = "$targetPackage does not expose native ACTION_SEARCH; falling back to in-app UI search.",
+                errorReason = "Unresolved native ACTION_SEARCH",
+                targetPackage = targetPackage,
+            ) to VerificationResult(
+                status = VerificationStatus.FAILED,
+                summary = "$targetPackage does not expose native ACTION_SEARCH; using in-app UI.",
+            )
+        }
+
+        return try {
+            context.startActivity(searchIntent)
+            val verification = verifyForegroundOrScreenChange(
+                expectedPackage = targetPackage,
+                beforeSnap = beforeSnap,
+                accessibility = accessibility,
+                geometry = geometry,
+                timeoutMs = 1800L,
+            )
+            // Require strictly that foreground stayed inside the requested native app (never Chrome).
+            val safeVerification = if (
+                verification.observedPackage != null &&
+                verification.observedPackage != targetPackage
+            ) {
+                VerificationResult(
+                    status = VerificationStatus.FAILED,
+                    summary = "Native search switched to unexpected package ${verification.observedPackage} instead of $targetPackage.",
+                    observedPackage = verification.observedPackage,
+                )
+            } else {
+                verification
+            }
+            ActionResult(
+                dispatched = true,
+                executionMethod = ExecutionMethod.DIRECT,
+                actionType = UniversalActionType.TYPE,
+                detail = "Dispatched native in-app search for \"$cleanQuery\" inside $targetPackage.",
+                targetPackage = targetPackage,
+            ) to safeVerification
+        } catch (e: Exception) {
+            ActionResult(
+                dispatched = false,
+                executionMethod = ExecutionMethod.DIRECT,
+                actionType = UniversalActionType.TYPE,
+                detail = "Native in-app search failed in $targetPackage: ${e.localizedMessage ?: "unknown"}",
+                errorReason = e.localizedMessage ?: "startActivity failed",
+                targetPackage = targetPackage,
+            ) to VerificationResult(
+                status = VerificationStatus.FAILED,
+                summary = "Native in-app search failed in $targetPackage; falling back to in-app UI.",
             )
         }
     }
@@ -2082,6 +2178,16 @@ class DeviceCommandExecutor(
                     DirectRouteKind.ACTION_VIEW_URL, DirectRouteKind.ACTION_VIEW_SEARCH_URL -> {
                         val uri = decision.uriString.orEmpty()
                         executeOpenUrlDirect(uri, decision.targetPackage, accessibility, geometry)
+                    }
+
+                    DirectRouteKind.ANDROID_IN_APP_SEARCH_INTENT -> {
+                        val pkg = decision.targetPackage ?: goal.targetAppPackage.orEmpty()
+                        executeInAppSearchDirect(
+                            query = goal.inputText.orEmpty(),
+                            targetPackage = pkg,
+                            accessibility = accessibility,
+                            geometry = geometry,
+                        )
                     }
 
                     DirectRouteKind.NOTIFICATION_PANEL_GLOBAL_ACTION -> {

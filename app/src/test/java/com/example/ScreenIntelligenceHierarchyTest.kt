@@ -34,6 +34,7 @@ import com.example.execution.UniversalSemanticClassifier
 import com.example.execution.VerificationResult
 import com.example.execution.VerificationStatus
 import com.example.model.InstalledAppInfo
+import com.example.model.LavaCommand
 import com.example.screen.DisplayGeometry
 import com.example.screen.HierarchicalRecognitionOutcome
 import com.example.screen.HierarchicalTargetRecognizer
@@ -585,6 +586,8 @@ class ScreenIntelligenceHierarchyTest {
     private val sampleInstalledApps = listOf(
         InstalledAppInfo("Chrome", "com.android.chrome"),
         InstalledAppInfo("YouTube", "com.google.android.youtube"),
+        InstalledAppInfo("Spotify", "com.spotify.music"),
+        InstalledAppInfo("Amazon", "in.amazon.mShop.android.shopping"),
         InstalledAppInfo("Settings", "com.android.settings"),
         InstalledAppInfo("WhatsApp", "com.whatsapp"),
     )
@@ -1064,6 +1067,161 @@ class ScreenIntelligenceHierarchyTest {
         // Verify legacy chat still intact alongside new memory types
         assertEquals("Legacy user chat", fakeDao.getById("msg_legacy_1")?.content)
         assertEquals(LavaMemoryTypes.EXECUTION_CHECKPOINT, fakeDao.getById("checkpoint_latest")?.memoryType)
+    }
+
+    @Test
+    fun nativeAppSearch_alwaysUsesNativeAppIntentNeverBrowserUrlAcrossAllApps() {
+        val commands = listOf(
+            Triple("Open YouTube and search Minecraft", "com.google.android.youtube", "Minecraft"),
+            Triple("Open YouTube app and search lofi beats", "com.google.android.youtube", "lofi beats"),
+            Triple("YouTube kholo aur Minecraft search karo", "com.google.android.youtube", "Minecraft"),
+            Triple("Hey Lava, can you open Spotify and search Arijit Singh?", "com.spotify.music", "Arijit Singh"),
+            Triple("Open Amazon then search wireless earbuds", "in.amazon.mShop.android.shopping", "wireless earbuds"),
+        )
+
+        val routeCtx = DirectRouteContext(installedApps = sampleInstalledApps)
+        commands.forEach { (rawCmd, expectedPkg, expectedQuery) ->
+            val parsed = UniversalCommandRouter.parseCommand(rawCmd)
+            assertEquals("Expected APP_SEARCH for '$rawCmd'", UniversalIntent.APP_SEARCH, parsed.mainIntent)
+            assertEquals(expectedQuery, parsed.searchQuery)
+            assertEquals(SemanticUiRole.SEARCH_INPUT, parsed.targetRole)
+
+            val plan = DynamicGoalPlanner.buildInitialPlan(parsed)
+            assertEquals(3, plan.size)
+
+            val openDecision = DirectActionResolver.evaluateForGoal(plan[0], routeCtx)
+            assertEquals(DirectRouteKind.ANDROID_APP_LAUNCH_INTENT, openDecision.routeKind)
+            assertEquals(expectedPkg, openDecision.targetPackage)
+
+            val searchDecision = DirectActionResolver.evaluateForGoal(plan[1], routeCtx)
+            assertTrue(searchDecision.supported)
+            assertEquals(
+                "Native app search must NEVER use ACTION_VIEW_SEARCH_URL for '$rawCmd'",
+                DirectRouteKind.ANDROID_IN_APP_SEARCH_INTENT,
+                searchDecision.routeKind,
+            )
+            assertEquals(expectedPkg, searchDecision.targetPackage)
+            assertNull("Native app search must NOT attach a web URL", searchDecision.uriString)
+        }
+
+        // Explicit browser commands still route to Chrome via ACTION_VIEW_SEARCH_URL.
+        val chromeCmd = UniversalCommandRouter.parseCommand("Open Chrome and search weather today")
+        assertEquals(UniversalIntent.WEB_SEARCH, chromeCmd.mainIntent)
+        val chromeSearchDecision = DirectActionResolver.evaluateForGoal(
+            DynamicGoalPlanner.buildInitialPlan(chromeCmd)[1],
+            routeCtx,
+        )
+        assertEquals(DirectRouteKind.ACTION_VIEW_SEARCH_URL, chromeSearchDecision.routeKind)
+        assertEquals("com.android.chrome", chromeSearchDecision.targetPackage)
+    }
+
+    @Test
+    fun nativeAppSearchFallback_opensNativeAppAndFallsBackToInAppSearchIconWithoutOpeningChrome() = runTest {
+        // Collapsed search trigger icon (e.g., YouTube/Spotify magnifying glass button) classifies as SEARCH_INPUT.
+        val collapsedSearchIcon = UiElementSnapshot(
+            index = 0,
+            left = 860,
+            top = 90,
+            right = 960,
+            bottom = 190,
+            contentDescription = "Search",
+            viewIdResourceName = "com.spotify.music:id/menu_search",
+            className = "android.widget.ImageButton",
+            packageName = "com.spotify.music",
+            isClickable = true,
+            isEditable = false,
+            canNativeClick = true,
+        )
+        assertEquals(SemanticUiRole.SEARCH_INPUT, UniversalSemanticClassifier.classify(collapsedSearchIcon))
+
+        val openedPackages = mutableListOf<String>()
+        val uiActions = mutableListOf<UniversalActionType>()
+
+        val coordinator = UniversalExecutionCoordinator(
+            contextProvider = { DirectRouteContext(installedApps = sampleInstalledApps) },
+            directExecutor = object : DirectStepExecutor {
+                override suspend fun executeDirect(
+                    goal: ExecutionGoal,
+                    decision: DirectRouteDecision,
+                ): Pair<ActionResult, VerificationResult> {
+                    assertFalse(
+                        "Browser package must never be launched for native app search",
+                        UniversalCommandRouter.isBrowserAppQueryOrPackage(decision.targetPackage),
+                    )
+                    return when (decision.routeKind) {
+                        DirectRouteKind.ANDROID_APP_LAUNCH_INTENT -> {
+                            openedPackages.add(decision.targetPackage.orEmpty())
+                            ActionResult(true, ExecutionMethod.DIRECT, goal.actionType, "Opened Spotify", targetPackage = decision.targetPackage) to
+                                VerificationResult(VerificationStatus.VERIFIED, "Spotify foreground", observedPackage = decision.targetPackage)
+                        }
+                        DirectRouteKind.ANDROID_IN_APP_SEARCH_INTENT -> {
+                            // Simulate app without ACTION_SEARCH activity -> must cleanly fall back to in-app UI!
+                            ActionResult(false, ExecutionMethod.DIRECT, goal.actionType, "ACTION_SEARCH unsupported", errorReason = "Unresolved") to
+                                VerificationResult(VerificationStatus.FAILED, "Fallback to in-app UI")
+                        }
+                        else -> error("Unexpected direct route: ${decision.routeKind}")
+                    }
+                }
+            },
+            recognizer = object : ScreenTargetRecognizer {
+                override suspend fun recognizeTarget(goal: ExecutionGoal, attempt: Int): ScreenTarget {
+                    return ScreenTarget(
+                        semanticRole = goal.targetRole,
+                        textOrLabel = "Search",
+                        packageContext = "com.spotify.music",
+                        pixelX = 910,
+                        pixelY = 140,
+                        recognitionMethod = RecognitionLevel.LEVEL_1_ACCESSIBILITY,
+                        confidence = 0.96f,
+                        isValidated = true,
+                    )
+                }
+            },
+            uiExecutor = object : UiStepActionExecutor {
+                override suspend fun executeUiAction(request: ActionRequest, goal: ExecutionGoal): ActionResult {
+                    uiActions.add(request.actionType)
+                    return ActionResult(true, ExecutionMethod.UI_AUTOMATION, request.actionType, "In-app ${request.actionType}")
+                }
+            },
+            verifier = object : StepVerificationEngine {
+                override suspend fun verify(goal: ExecutionGoal, actionResult: ActionResult, target: ScreenTarget?) =
+                    VerificationResult(VerificationStatus.VERIFIED, "Verified inside Spotify", observedPackage = "com.spotify.music")
+            },
+            confirmationHandler = object : GoalConfirmationHandler {
+                override suspend fun confirmGoal(goal: ExecutionGoal): Boolean = true
+            },
+        )
+
+        val result = coordinator.executeCommand("Open Spotify and search Arijit Singh")
+        assertTrue(result.completed)
+        assertEquals(listOf("com.spotify.music"), openedPackages)
+        assertEquals(listOf(UniversalActionType.TYPE, UniversalActionType.SUBMIT), uiActions)
+    }
+
+    @Test
+    fun browserRedirectGuard_redirectsChromeToExplicitlyRequestedNativeAppAndPreservesExplicitChrome() {
+        val chromeOpen = LavaCommand.OpenApp(packageName = "com.android.chrome", appLabel = "Chrome")
+
+        val ytGuarded = UniversalCommandRouter.guardAgainstUnrequestedBrowserRedirect(
+            command = chromeOpen,
+            lastUserText = "open youtube and search anything",
+            installedApps = sampleInstalledApps,
+        ) as LavaCommand.OpenApp
+        assertEquals("com.google.android.youtube", ytGuarded.packageName)
+
+        val spotifyGuarded = UniversalCommandRouter.guardAgainstUnrequestedBrowserRedirect(
+            command = chromeOpen,
+            lastUserText = "please open Spotify and play some songs",
+            installedApps = sampleInstalledApps,
+        ) as LavaCommand.OpenApp
+        assertEquals("com.spotify.music", spotifyGuarded.packageName)
+
+        val explicitChrome = UniversalCommandRouter.guardAgainstUnrequestedBrowserRedirect(
+            command = chromeOpen,
+            lastUserText = "Open Chrome and search Minecraft",
+            installedApps = sampleInstalledApps,
+        ) as LavaCommand.OpenApp
+        assertEquals("com.android.chrome", explicitChrome.packageName)
     }
 
     private class InMemoryLavaMemoryDao(

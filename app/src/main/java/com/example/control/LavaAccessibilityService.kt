@@ -1451,12 +1451,14 @@ class LavaAccessibilityService : AccessibilityService() {
         targetY: Int,
     ): Boolean {
         if (targetNode != null && targetNode.isVisibleToUser && targetNode.isEnabled) {
-            if (!targetNode.isFocused) {
+            if (!targetNode.isFocused || !targetNode.isEditable) {
                 if (!performNativeClick(targetNode) && targetX >= 0 && targetY >= 0) {
                     performTap(targetX.toFloat(), targetY.toFloat(), 65L)
                 }
-                targetNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-                delay(180L)
+                if (targetNode.isEditable) {
+                    targetNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                }
+                delay(220L)
             }
             if (targetNode.isEditable && isNodeRoleCompatible(targetNode, expectedRole)) {
                 val args = Bundle().apply {
@@ -1468,15 +1470,22 @@ class LavaAccessibilityService : AccessibilityService() {
             }
         } else if (targetX >= 0 && targetY >= 0) {
             performTap(targetX.toFloat(), targetY.toFloat(), 65L)
-            delay(220L)
+            delay(260L)
         }
 
-        // After focusing a collapsed search/address bar, check the newly focused input node strictly by role.
-        val focused = findInputTargetNode(expectedRole) ?: return false
+        // After tapping a collapsed search icon/bar in a native app (e.g., YouTube, Settings, Spotify),
+        // poll briefly for the newly opened role-compatible editable field to receive input focus.
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
-        return focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        repeat(4) { attempt ->
+            val focused = findInputTargetNode(expectedRole)
+            if (focused != null && focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+                return true
+            }
+            if (attempt < 3) delay(150L)
+        }
+        return false
     }
 
     /**

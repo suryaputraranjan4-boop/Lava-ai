@@ -1566,18 +1566,29 @@ class LavaSessionController private constructor(
         }
 
         val currentApps = _uiState.value.installedApps
-        val result = when (effectiveCommand) {
+        val latestUserText = _uiState.value.messages
+            .lastOrNull { it.role == ConversationRole.USER }
+            ?.text
+        val guardedCommand = UniversalCommandRouter.guardAgainstUnrequestedBrowserRedirect(
+            command = effectiveCommand,
+            lastUserText = latestUserText,
+            installedApps = currentApps,
+        )
+        if (guardedCommand != effectiveCommand) {
+            Log.i(TAG, "Guarded OpenApp against browser redirect: $effectiveCommand -> $guardedCommand (user='$latestUserText')")
+        }
+        val result = when (guardedCommand) {
             is LavaCommand.VisualizeScreen -> executeVisualExplanationInternal(
-                focusQuery = effectiveCommand.focusQuery,
+                focusQuery = guardedCommand.focusQuery,
                 mode = VisualizationMode.EXPLAIN_SCREEN,
                 triggeredByLiveTool = reportBackToAi,
             )
             is LavaCommand.GuideTap -> executeVisualExplanationInternal(
-                focusQuery = effectiveCommand.goal,
+                focusQuery = guardedCommand.goal,
                 mode = VisualizationMode.TAP_GUIDE,
                 triggeredByLiveTool = reportBackToAi,
             )
-            else -> commandExecutor.execute(effectiveCommand, currentApps)
+            else -> commandExecutor.execute(guardedCommand, currentApps)
         }
 
         val refreshedApps = if (command is LavaCommand.ListInstalledApps) {
