@@ -825,6 +825,91 @@ object OpenCvUiMatcher {
         }
     }
 
+    /**
+     * Evaluates learned visual selectors on the shared [screenBitmap] and emits a normalized
+     * [SourceObservationBatch] aligned to [frameVersion] for parallel [PerceptionFusionEngine] fusion.
+     */
+    fun matchSelectorsToObservations(
+        screenBitmap: Bitmap,
+        frameVersion: Long,
+        selectors: List<LearnedUiSelector>,
+        referenceFileProvider: (String?) -> File?,
+        foregroundPackage: String,
+        geometry: DisplayGeometry,
+    ): SourceObservationBatch {
+        val startNs = System.nanoTime()
+        if (selectors.isEmpty()) {
+            return SourceObservationBatch(
+                source = PerceptionSource.OPENCV,
+                status = ObservationStatus.NOT_DETECTED,
+                frameVersion = frameVersion,
+                elapsedMs = elapsedMsSince(startNs),
+                detail = "No learned visual references to match.",
+            )
+        }
+        if (!ensureInitialized()) {
+            return SourceObservationBatch(
+                source = PerceptionSource.OPENCV,
+                status = ObservationStatus.UNSUPPORTED,
+                frameVersion = frameVersion,
+                elapsedMs = elapsedMsSince(startNs),
+                detail = "OpenCV native library unavailable.",
+            )
+        }
+
+        val observations = mutableListOf<PerceivedElementObservation>()
+        val staleIds = mutableListOf<String>()
+        val nowMs = System.currentTimeMillis()
+
+        for (sel in selectors.take(3)) {
+            val refFile = referenceFileProvider(sel.visualRefFileId)
+            if (refFile == null) {
+                staleIds.add(sel.id)
+                continue
+            }
+            val match = matchLearnedVisualTarget(
+                screenBitmap = screenBitmap,
+                referenceFile = refFile,
+                selector = sel,
+                foregroundPackage = foregroundPackage,
+                geometry = geometry,
+            )
+            if (match.verified && match.bounds != null && !match.isAmbiguous) {
+                observations.add(
+                    PerceivedElementObservation(
+                        source = PerceptionSource.OPENCV,
+                        frameVersion = frameVersion,
+                        capturedAtMs = nowMs,
+                        bounds = match.bounds,
+                        text = sel.label ?: sel.targetQuery,
+                        hintText = sel.hintText,
+                        resourceId = sel.viewIdResourceName,
+                        className = sel.className,
+                        packageName = foregroundPackage,
+                        clickable = true,
+                        confidence = match.confidence,
+                        matchedSelectorId = sel.id,
+                        evidence = "opencv_${match.method.name.lowercase()}",
+                    )
+                )
+            } else if (!match.isAmbiguous) {
+                staleIds.add(sel.id)
+            }
+        }
+
+        val elapsed = elapsedMsSince(startNs)
+        return SourceObservationBatch(
+            source = PerceptionSource.OPENCV,
+            status = if (observations.isNotEmpty()) ObservationStatus.VERIFIED else ObservationStatus.NOT_DETECTED,
+            frameVersion = frameVersion,
+            capturedAtMs = nowMs,
+            elements = observations,
+            staleSelectorIds = staleIds,
+            elapsedMs = elapsed,
+            detail = "OpenCV matched ${observations.size}/${selectors.take(3).size} learned crops in ${elapsed}ms.",
+        )
+    }
+
     private fun elapsedMsSince(startNs: Long): Long {
         return ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
     }

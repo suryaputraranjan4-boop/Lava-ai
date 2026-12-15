@@ -15,11 +15,37 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 
+data class ProvisionalTranscriptPrep(
+    val partialTranscript: String = "",
+    val prefetchedPackages: List<String> = emptyList(),
+    val likelyActionable: Boolean = false,
+    val reversibleOnly: Boolean = true,
+)
+
+enum class PlanRevisionMode {
+    NEW_TASK,
+    APPEND_STEPS,
+    REPLACE_PENDING,
+    CANCEL_PENDING_SEND,
+}
+
+data class DynamicPlanRevision(
+    val mode: PlanRevisionMode,
+    val steps: List<ExecutionStep> = emptyList(),
+    val reason: String = "",
+)
+
+data class ValidatedPlanResult(
+    val isValid: Boolean,
+    val sanitizedSteps: List<ExecutionStep> = emptyList(),
+    val errors: List<String> = emptyList(),
+)
+
 /**
- * Ultra-fast (<2s) AI fallback command planner for complex freeform Hindi / Hinglish / English
- * natural-language commands that local deterministic parsing did not match.
+ * Ultra-fast (<2s) AI hybrid command planner for complex freeform English / Hindi / Hinglish
+ * natural-language commands and dynamic mid-execution plan revisions.
  *
- * Uses Gemini Flash with `thinkingBudget = 0`, `temperature = 0.0`, and strict JSON output
+ * Uses Gemini Flash with low-latency thinking config, `temperature = 0.0`, and strict JSON output
  * so complex multi-step commands are understood accurately within ~0.6–1.8s, while normal
  * conversation cleanly returns [CommandClassification.NormalChat].
  */
@@ -79,6 +105,56 @@ class FastAiCommandPlanner(
         }
     }
 
+    /**
+     * Dynamically plans a mid-execution revision (append, replace pending, or cancel incompatible
+     * pending steps) when the user speaks or types a follow-up while a task is already running.
+     * Completed steps are passed as read-only context so Gemini NEVER repeats completed actions.
+     */
+    suspend fun planRevisionWithTimeout(
+        followUpCommand: String,
+        activeTask: PlannedStepTask,
+        completedStepIds: Set<String>,
+        installedApps: List<InstalledAppInfo>,
+        apiKey: String?,
+        timeoutMs: Long = 2200L,
+    ): DynamicPlanRevision? {
+        val key = apiKey?.trim().orEmpty()
+        if (key.isEmpty() || followUpCommand.isBlank()) return null
+
+        return withTimeoutOrNull(timeoutMs) {
+            withContext(Dispatchers.IO) {
+                val appHints = installedApps.asSequence()
+                    .map { it.label.trim() }
+                    .filter { it.isNotEmpty() }
+                    .distinct()
+                    .take(45)
+                    .joinToString(", ")
+
+                val orderedModels = orderPlannerModelsAvoidingBusy()
+                for (model in orderedModels) {
+                    val payloadJson = buildRevisionRequestJson(
+                        followUpCommand = followUpCommand,
+                        activeTask = activeTask,
+                        completedStepIds = completedStepIds,
+                        appHints = appHints,
+                        modelId = model,
+                    )
+                    val responseText = runCatching {
+                        callGeminiJson(model, key, payloadJson)
+                    }.getOrNull() ?: continue
+
+                    val revision = parseRevisionJson(
+                        jsonText = responseText,
+                        followUpCommand = followUpCommand,
+                        installedApps = installedApps,
+                    )
+                    if (revision != null) return@withContext revision
+                }
+                null
+            }
+        }
+    }
+
     private fun callGeminiJson(modelId: String, apiKey: String, payloadJson: String): String? {
         val url = "$GEMINI_REST_BASE/$modelId:generateContent?key=$apiKey"
         val body = payloadJson.toRequestBody(JSON_MEDIA_TYPE)
@@ -121,43 +197,47 @@ class FastAiCommandPlanner(
 
     private fun buildRequestJson(rawCommand: String, appHints: String, modelId: String): String {
         val systemPrompt = """
-            You are LAVA's Command Understanding & Step Decomposition Engine for English, Hindi, and Hinglish (including spoken typos like "than" for "then").
+            You are LAVA's Hybrid Natural Language Understanding & Autonomous Step Planning Engine for English, Hindi (Devanagari), and Hinglish (including colloquial/jumbled phrasing like "YouTube khol bhai, lo-fi beats search kar aur pehla video chala de", "Nahi ruk, Chrome nahi YouTube khol", or spoken typos like "than" for "then").
             ALWAYS DO TWO STAGES BEFORE RESPONDING:
             STAGE 1 — UNDERSTAND USER INTENT:
             Read the ENTIRE sentence carefully and determine what the user truly wants to achieve.
             If it is normal chat/question (not a device/app task), return {"is_action":false,"understood_goal":"Normal conversation","steps":[]}.
             If it is an actionable task, write a concise "understood_goal" summarizing ALL distinct tasks the user asked for.
             STAGE 2 — BREAK INTO SHORTEST DIRECT ATOMIC STEPS:
-            Decompose the understood goal into the SHORTEST POSSIBLE direct steps.
+            Decompose the understood goal into the SHORTEST POSSIBLE direct steps with explicit dependencies when needed.
             CRITICAL RULES:
             - NEVER emit a separate "open_app" step before "search", "open_url", "whatsapp_message", "sms_message", or "call" for the same app! Those actions launch directly into the target screen/results in ONE step.
-            - NEVER dump later steps or connectors ("and then", "and than", "then open Chrome", "aur phir ...") inside an earlier search query!
+            - NEVER dump later steps or connectors ("and then", "and than", "then open Chrome", "aur phir ...") inside an earlier search query or type text!
             - Example input: "open youtube and search for anything and than open chrome and search anything"
-              WRONG: [{"action":"open_app","app":"YouTube"},{"action":"search","app":"YouTube","query":"anything and than open chrome and search anything"}]
               CORRECT (2 direct steps): {"is_action":true,"understood_goal":"Search 'anything' on YouTube, then search 'anything' on Chrome","steps":[{"action":"search","app":"YouTube","query":"anything"},{"action":"search","app":"Chrome","query":"anything"}]}
+            - Example input: "YouTube khol bhai, lo-fi beats search kar aur pehla video chala de."
+              CORRECT: {"is_action":true,"understood_goal":"Search lo-fi beats on YouTube and play first video","steps":[{"id":"s1","action":"search","app":"YouTube","query":"lo-fi beats"},{"id":"s2","action":"tap","target":"first video","depends_on":["s1"]}]}
+            - Example input: "Pehle Settings open karna, Wi-Fi check karna, phir YouTube par cricket highlights search kar dena."
+              CORRECT: {"is_action":true,"understood_goal":"Open Settings, check Wi-Fi, then search cricket highlights on YouTube","steps":[{"id":"s1","action":"open_app","app":"Settings"},{"id":"s2","action":"tap","target":"Wi-Fi","depends_on":["s1"]},{"id":"s3","action":"search","app":"YouTube","query":"cricket highlights"}]}
             - Preserve genuine multi-word search queries like "Tom and Jerry" intact.
             - Keep native apps native (never substitute Chrome for YouTube/Spotify/WhatsApp/Instagram).
+            - For genuinely irreversible/consequential actions (deleting files/accounts, payments, final public post publish, form submission), include a "confirm_user" step or set "requires_confirmation":true.
             Allowed step actions (NO step limit — generate as many sequential steps as the complete multi-app task requires):
-            - {"action":"open_app","app":"<AppName>"} (ONLY when user just wants to open an app with no direct search/chat/call)
-            - {"action":"search","app":"<AppName>","query":"<PureSearchQueryOnly>"} (directly opens app to search results in 1 step)
-            - {"action":"whatsapp_message","recipient":"<NameOrNumber>","message":"<Body>"} (directly opens contact chat & auto-sends)
-            - {"action":"sms_message","recipient":"<NameOrNumber>","message":"<Body>"}
-            - {"action":"call","recipient":"<NameOrNumber>"} (directly places phone call)
-            - {"action":"open_url","url":"<https://...>","app":"<OptionalBrowser>"}
-            - {"action":"tap","target":"<VisibleLabel>"}
-            - {"action":"type","text":"<ExactText>"}
-            - {"action":"scroll","direction":"up|down|left|right"}
-            - {"action":"back"}
-            - {"action":"home"}
-            - {"action":"notification_panel","panel_action":"open|close|open_quick_settings|expand_full"}
-            - {"action":"wait_operation","operation":"ai_image_generation|ai_video_generation|file_download|apk_download|app_installation|file_upload|cloud_processing|video_rendering|document_generation|data_processing|large_file_transfer","hint":"<OptionalFileOrPkgHint>","output_key":"<ContextKey>"}
-            - {"action":"wait_condition","appear":"<OptionalButtonOrText>","disappear":"<OptionalLoadingText>","percentage":100,"app":"<OptionalApp>"}
-            - {"action":"wait_time","mode":"relative|absolute","duration_ms":60000,"clock_time":"<Optional e.g. 3:15 PM>","message":"<ReminderText>"}
-            - {"action":"notify_user","message":"<NotificationText>"}
-            - {"action":"file_op","file_action":"create_folder|move|copy|create|save|zip|verify","source":"<PathOrKey>","target":"<TargetPath>","content":"<OptionalText>","output_key":"<ContextKey>"}
-            - {"action":"install_apk","source_key":"downloaded_apk","package":"<OptionalPkg>"}
-            - {"action":"share_attach","app":"<WhatsApp|Gmail|Google Drive|Instagram>","recipient":"<OptionalRecipient>","input_key":"<ContextKey>","text":"<OptionalCaptionOrBody>"}
-            - {"action":"confirm_user","prompt":"<Consequential action requiring user approval, e.g. publish post or submit form>"}
+            - {"id":"<OptionalId>","action":"open_app","app":"<AppName>","depends_on":[...],"verification":"<OptionalCheck>","max_retries":2}
+            - {"id":"<OptionalId>","action":"search","app":"<AppName>","query":"<PureSearchQueryOnly>","depends_on":[...]}
+            - {"id":"<OptionalId>","action":"whatsapp_message","recipient":"<NameOrNumber>","message":"<Body>","send":true}
+            - {"id":"<OptionalId>","action":"sms_message","recipient":"<NameOrNumber>","message":"<Body>","send":true}
+            - {"id":"<OptionalId>","action":"call","recipient":"<NameOrNumber>"}
+            - {"id":"<OptionalId>","action":"open_url","url":"<https://...>","app":"<OptionalBrowser>"}
+            - {"id":"<OptionalId>","action":"tap","target":"<VisibleLabel>","depends_on":[...]}
+            - {"id":"<OptionalId>","action":"type","text":"<ExactText>","depends_on":[...]}
+            - {"id":"<OptionalId>","action":"scroll","direction":"up|down|left|right"}
+            - {"id":"<OptionalId>","action":"back"}
+            - {"id":"<OptionalId>","action":"home"}
+            - {"id":"<OptionalId>","action":"notification_panel","panel_action":"open|close|open_quick_settings|expand_full"}
+            - {"id":"<OptionalId>","action":"wait_operation","operation":"ai_image_generation|ai_video_generation|file_download|apk_download|app_installation|file_upload|cloud_processing|video_rendering|document_generation|data_processing|large_file_transfer","hint":"<OptionalFileOrPkgHint>","output_key":"<ContextKey>"}
+            - {"id":"<OptionalId>","action":"wait_condition","appear":"<OptionalButtonOrText>","disappear":"<OptionalLoadingText>","percentage":100,"app":"<OptionalApp>"}
+            - {"id":"<OptionalId>","action":"wait_time","mode":"relative|absolute","duration_ms":60000,"clock_time":"<Optional e.g. 3:15 PM>","message":"<ReminderText>"}
+            - {"id":"<OptionalId>","action":"notify_user","message":"<NotificationText>"}
+            - {"id":"<OptionalId>","action":"file_op","file_action":"create_folder|move|copy|create|save|zip|verify","source":"<PathOrKey>","target":"<TargetPath>","content":"<OptionalText>","output_key":"<ContextKey>"}
+            - {"id":"<OptionalId>","action":"install_apk","source_key":"downloaded_apk","package":"<OptionalPkg>"}
+            - {"id":"<OptionalId>","action":"share_attach","app":"<WhatsApp|Gmail|Google Drive|Instagram>","recipient":"<OptionalRecipient>","input_key":"<ContextKey>","text":"<OptionalCaptionOrBody>"}
+            - {"id":"<OptionalId>","action":"confirm_user","prompt":"<Consequential action requiring user approval>"}
             Return ONLY valid JSON: {"is_action":boolean,"understood_goal":string,"summary":string,"steps":[...]}.
         """.trimIndent()
 
@@ -177,6 +257,49 @@ class FastAiCommandPlanner(
         }
 
         return """{"systemInstruction":{"parts":[{"text":${quoteJson(systemPrompt)}}]},"contents":[{"role":"user","parts":[{"text":${quoteJson(userPrompt)}}]}],"generationConfig":{"temperature":0.0,"maxOutputTokens":2048,"responseMimeType":"application/json",$thinkingJson}}"""
+    }
+
+    private fun buildRevisionRequestJson(
+        followUpCommand: String,
+        activeTask: PlannedStepTask,
+        completedStepIds: Set<String>,
+        appHints: String,
+        modelId: String,
+    ): String {
+        val systemPrompt = """
+            You are LAVA's Dynamic Mid-Execution Plan Revision Engine.
+            An autonomous task is currently running. The user just gave a follow-up instruction, correction, or addition (English, Hindi, or Hinglish).
+            NEVER repeat steps already listed as COMPLETED.
+            Choose one mode:
+            - "append_steps": keep pending steps and append new steps after them.
+            - "replace_pending": cancel incompatible pending steps and replace them with new steps (completed steps remain untouched).
+            - "cancel_pending_send": cancel any pending send/submit steps while keeping chat/draft open (e.g. "Message mat bhej, sirf chat open kar").
+            - "new_task": completely unrelated new task.
+            Return ONLY valid JSON: {"mode":"append_steps|replace_pending|cancel_pending_send|new_task","reason":string,"steps":[...]}.
+        """.trimIndent()
+
+        val completedSummary = activeTask.steps
+            .filter { it.id in completedStepIds || it.status == StepStatus.COMPLETED }
+            .joinToString("; ") { "${it.id}:${it.title}" }
+        val pendingSummary = activeTask.steps
+            .filter { it.id !in completedStepIds && it.status == StepStatus.PENDING }
+            .joinToString("; ") { "${it.id}:${it.title}" }
+
+        val userPrompt = buildString {
+            append("Active objective: ").append(activeTask.originalCommand)
+            append("\nCompleted steps (DO NOT REPEAT): ").append(completedSummary.ifBlank { "none" })
+            append("\nPending steps: ").append(pendingSummary.ifBlank { "none" })
+            append("\nUser follow-up: ").append(followUpCommand)
+            if (appHints.isNotBlank()) {
+                append("\nInstalled apps: ").append(appHints)
+            }
+        }
+        val thinkingJson = if (modelId.contains("3.5-flash-lite")) {
+            """"thinkingConfig":{"thinkingBudget":0}"""
+        } else {
+            """"thinkingConfig":{"thinkingLevel":"minimal"}"""
+        }
+        return """{"systemInstruction":{"parts":[{"text":${quoteJson(systemPrompt)}}]},"contents":[{"role":"user","parts":[{"text":${quoteJson(userPrompt)}}]}],"generationConfig":{"temperature":0.0,"maxOutputTokens":1024,"responseMimeType":"application/json",$thinkingJson}}"""
     }
 
     companion object {
@@ -253,10 +376,19 @@ class FastAiCommandPlanner(
             val built = mutableListOf<ExecutionStep>()
             var activePkg: String? = null
             var activeLabel: String? = null
+            val rawIdToFinalId = linkedMapOf<String, String>()
 
             stepsArr.forEachIndexed { i, elem ->
                 val item = elem as? Map<*, *> ?: return@forEachIndexed
                 val action = item.str("action").lowercase(Locale.US)
+                val rawStepId = item.str("id").ifBlank { "ai_raw_$i" }
+                val rawDeps = (item["depends_on"] as? List<*>)
+                    ?.mapNotNull { it?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }
+                    .orEmpty()
+                val verificationReq = item.str("verification")
+                val maxRetries = (item["max_retries"] as? Number)?.toInt()?.coerceIn(0, 4) ?: 2
+                val requiresConfirmFlag = (item["requires_confirmation"] as? Boolean) ?: false
+                val startIndexBefore = built.size
                 when (action) {
                     "open_app" -> {
                         val appRaw = StepExecutionPlanner.cleanAppNameQuery(item.str("app"))
@@ -342,6 +474,7 @@ class FastAiCommandPlanner(
                     "whatsapp_message", "sms_message" -> {
                         val recipient = item.str("recipient")
                         val body = item.str("message").ifBlank { "Hi" }
+                        val shouldSend = (item["send"] as? Boolean) ?: true
                         if (recipient.isEmpty()) return@forEachIndexed
                         val isSms = action == "sms_message"
                         val appLabel = if (isSms) "Messages" else "WhatsApp"
@@ -368,20 +501,22 @@ class FastAiCommandPlanner(
                                 textPayload = body,
                             )
                         )
-                        built.add(
-                            ExecutionStep(
-                                id = "ai_send_$i",
-                                index = built.size + 1,
-                                title = "Send message to $recipient",
-                                actionKind = StepActionKind.CLICK_SEND_BUTTON,
-                                mode = StepExecutionMode.ACCESSIBILITY_UI,
-                                detail = "Auto-tap Send button via Accessibility",
-                                targetAppQuery = appLabel,
-                                targetPackage = pkg,
-                                recipient = recipient,
-                                textPayload = body,
+                        if (shouldSend) {
+                            built.add(
+                                ExecutionStep(
+                                    id = "ai_send_$i",
+                                    index = built.size + 1,
+                                    title = "Send message to $recipient",
+                                    actionKind = StepActionKind.CLICK_SEND_BUTTON,
+                                    mode = StepExecutionMode.ACCESSIBILITY_UI,
+                                    detail = "Auto-tap Send button via Accessibility",
+                                    targetAppQuery = appLabel,
+                                    targetPackage = pkg,
+                                    recipient = recipient,
+                                    textPayload = body,
+                                )
                             )
-                        )
+                        }
                     }
 
                     "call" -> {
@@ -689,16 +824,36 @@ class FastAiCommandPlanner(
                         )
                     }
                 }
+                if (built.size > startIndexBefore) {
+                    val firstAdded = built[startIndexBefore]
+                    built[startIndexBefore] = firstAdded.copy(
+                        dependencies = rawDeps,
+                        verificationRequirement = verificationReq.ifBlank { firstAdded.verificationRequirement },
+                        maxRetries = maxRetries,
+                        requiresConfirmation = firstAdded.requiresConfirmation || requiresConfirmFlag,
+                    )
+                    rawIdToFinalId[rawStepId] = firstAdded.id
+                }
             }
 
             if (built.isEmpty()) return CommandClassification.NormalChat
             val compact = StepExecutionPlanner.deduplicateRedundantSteps(built)
-            val reindexed = compact.mapIndexed { idx, s ->
-                s.copy(
-                    id = "step_${idx + 1}_${s.actionKind.name.lowercase(Locale.US)}",
-                    index = idx + 1,
-                )
+            val preReindexToFinalId = linkedMapOf<String, String>()
+            val provisionalReindexed = compact.mapIndexed { idx, s ->
+                val newId = "step_${idx + 1}_${s.actionKind.name.lowercase(Locale.US)}"
+                preReindexToFinalId[s.id] = newId
+                s.copy(id = newId, index = idx + 1)
             }
+            val remapped = provisionalReindexed.map { step ->
+                val mappedDeps = step.dependencies.mapNotNull { depRaw ->
+                    val preId = rawIdToFinalId[depRaw] ?: depRaw
+                    preReindexToFinalId[preId]?.takeIf { it != step.id }
+                }.distinct()
+                step.copy(dependencies = mappedDeps)
+            }
+            val validated = validatePlannedSteps(remapped, installedApps)
+            if (!validated.isValid || validated.sanitizedSteps.isEmpty()) return null
+            val reindexed = validated.sanitizedSteps
             val summary = obj.str("understood_goal")
                 .ifBlank { obj.str("summary") }
                 .ifBlank {
@@ -713,6 +868,181 @@ class FastAiCommandPlanner(
                     targetAppPackage = reindexed.firstOrNull { !it.targetPackage.isNullOrBlank() }?.targetPackage,
                     targetAppLabel = reindexed.firstOrNull { !it.targetAppQuery.isNullOrBlank() }?.targetAppQuery,
                 )
+            )
+        }
+
+        /**
+         * Parses a dynamic mid-execution revision JSON produced by [planRevisionWithTimeout].
+         */
+        fun parseRevisionJson(
+            jsonText: String,
+            followUpCommand: String,
+            installedApps: List<InstalledAppInfo>,
+        ): DynamicPlanRevision? {
+            val cleanJson = jsonText.trim()
+                .removePrefix("```json")
+                .removePrefix("```")
+                .removeSuffix("```")
+                .trim()
+            val obj = parseJsonObject(cleanJson) ?: return null
+            val modeRaw = obj.str("mode").lowercase(Locale.US)
+            val mode = when (modeRaw) {
+                "append_steps" -> PlanRevisionMode.APPEND_STEPS
+                "replace_pending" -> PlanRevisionMode.REPLACE_PENDING
+                "cancel_pending_send" -> PlanRevisionMode.CANCEL_PENDING_SEND
+                "new_task" -> PlanRevisionMode.NEW_TASK
+                else -> return null
+            }
+            val reason = obj.str("reason")
+            if (mode == PlanRevisionMode.CANCEL_PENDING_SEND) {
+                return DynamicPlanRevision(mode = mode, steps = emptyList(), reason = reason)
+            }
+            val wrappedJson = """{"is_action":true,"understood_goal":${quoteJson(reason.ifBlank { followUpCommand })},"steps":${
+                extractRawArraySubstring(cleanJson, "steps") ?: "[]"
+            }}"""
+            val parsed = parseJsonPlan(wrappedJson, followUpCommand, installedApps)
+            val steps = (parsed as? CommandClassification.ActionPlan)?.task?.steps.orEmpty()
+            return DynamicPlanRevision(mode = mode, steps = steps, reason = reason)
+        }
+
+        private fun extractRawArraySubstring(json: String, key: String): String? {
+            val keyIdx = json.indexOf("\"$key\"")
+            if (keyIdx < 0) return null
+            val arrStart = json.indexOf('[', keyIdx)
+            if (arrStart < 0) return null
+            var depth = 0
+            var inStr = false
+            var escaped = false
+            for (i in arrStart until json.length) {
+                val c = json[i]
+                if (inStr) {
+                    if (escaped) escaped = false
+                    else if (c == '\\') escaped = true
+                    else if (c == '"') inStr = false
+                } else {
+                    when (c) {
+                        '"' -> inStr = true
+                        '[' -> depth++
+                        ']' -> {
+                            depth--
+                            if (depth == 0) return json.substring(arrStart, i + 1)
+                        }
+                    }
+                }
+            }
+            return null
+        }
+
+        /**
+         * Strict schema & safety validator for AI-generated execution plans:
+         * - Rejects empty/malformed payloads.
+         * - Detects circular or self dependencies in the step graph.
+         * - Enforces confirmation on destructive/irreversible file delete/payment actions.
+         */
+        fun validatePlannedSteps(
+            steps: List<ExecutionStep>,
+            installedApps: List<InstalledAppInfo> = emptyList(),
+        ): ValidatedPlanResult {
+            if (steps.isEmpty()) {
+                return ValidatedPlanResult(isValid = false, errors = listOf("Empty step list"))
+            }
+            val errors = mutableListOf<String>()
+            val knownIds = steps.map { it.id }.toSet()
+            val depMap = steps.associate { it.id to it.dependencies }
+
+            // Cycle detection (DFS 3-color)
+            val state = hashMapOf<String, Int>() // 0=unvisited, 1=visiting, 2=done
+            fun hasCycle(id: String): Boolean {
+                val cur = state[id] ?: 0
+                if (cur == 1) return true
+                if (cur == 2) return false
+                state[id] = 1
+                for (dep in depMap[id].orEmpty()) {
+                    if (dep in knownIds && hasCycle(dep)) return true
+                }
+                state[id] = 2
+                return false
+            }
+            for (s in steps) {
+                if (hasCycle(s.id)) {
+                    errors.add("Circular dependency detected at ${s.id}")
+                    break
+                }
+            }
+
+            val sanitized = steps.mapIndexed { idx, step ->
+                when (step.actionKind) {
+                    StepActionKind.OPEN_APP -> {
+                        if (step.targetAppQuery.isNullOrBlank() && step.targetPackage.isNullOrBlank()) {
+                            errors.add("Step ${step.id} OPEN_APP missing target app")
+                        }
+                    }
+                    StepActionKind.TYPE_TEXT, StepActionKind.IN_APP_SEARCH_INTENT -> {
+                        if (step.textPayload.isNullOrBlank()) {
+                            errors.add("Step ${step.id} ${step.actionKind} missing textPayload")
+                        }
+                    }
+                    StepActionKind.TAP_ELEMENT -> {
+                        if (step.targetElementQuery.isNullOrBlank()) {
+                            errors.add("Step ${step.id} TAP_ELEMENT missing targetElementQuery")
+                        }
+                    }
+                    else -> Unit
+                }
+
+                // Auto-enforce confirmation on genuinely irreversible delete/payment operations
+                val isDestructive = (step.actionKind == StepActionKind.FILE_OPERATION &&
+                    step.fileAction?.lowercase(Locale.US) in setOf("delete", "remove", "wipe")) ||
+                    Regex("""\b(?:pay\s+now|confirm\s+payment|delete\s+account|permanently\s+delete)\b""", RegexOption.IGNORE_CASE)
+                        .containsMatchIn("${step.title} ${step.targetElementQuery.orEmpty()}")
+                val validDeps = step.dependencies.filter { it in knownIds && it != step.id }
+                step.copy(
+                    index = idx + 1,
+                    dependencies = validDeps,
+                    requiresConfirmation = step.requiresConfirmation || isDestructive,
+                )
+            }
+
+            return ValidatedPlanResult(
+                isValid = errors.isEmpty(),
+                sanitizedSteps = sanitized,
+                errors = errors,
+            )
+        }
+
+        /**
+         * Streaming voice-compatible provisional preparation (100% safe & reversible):
+         * Parses partial user speech transcripts to pre-resolve target app packages and
+         * UI Memory prefetch keys so execution starts immediately once the final intent settles.
+         * NEVER executes UI clicks, typing, messages, calls, or any irreversible action!
+         */
+        fun extractProvisionalPrep(
+            partialTranscript: String,
+            installedApps: List<InstalledAppInfo>,
+        ): ProvisionalTranscriptPrep {
+            val trimmed = partialTranscript.trim()
+            if (trimmed.length < 4) return ProvisionalTranscriptPrep()
+            val lower = trimmed.lowercase(Locale.US)
+
+            val matchedApps = installedApps.filter { app ->
+                val label = app.label.trim().lowercase(Locale.US)
+                label.length >= 3 && Regex("""\b${Regex.escape(label)}\b""").containsMatchIn(lower)
+            }.distinctBy { it.packageName }
+
+            val aliasHints = listOf("youtube", "chrome", "whatsapp", "settings", "instagram", "spotify", "gmail", "maps")
+                .filter { Regex("""\b${Regex.escape(it)}\b""").containsMatchIn(lower) }
+                .mapNotNull { StepExecutionPlanner.resolveInstalledApp(it, installedApps) }
+
+            val resolvedPackages = (matchedApps + aliasHints)
+                .map { it.packageName }
+                .distinct()
+
+            val mightBeAction = StepExecutionPlanner.mightBeComplexActionCommand(trimmed, installedApps)
+            return ProvisionalTranscriptPrep(
+                partialTranscript = trimmed,
+                prefetchedPackages = resolvedPackages,
+                likelyActionable = mightBeAction || resolvedPackages.isNotEmpty(),
+                reversibleOnly = true,
             )
         }
 

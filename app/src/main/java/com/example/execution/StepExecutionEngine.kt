@@ -1,9 +1,13 @@
 package com.example.execution
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import java.util.concurrent.ConcurrentLinkedQueue
 
 /**
  * Shared long-horizon execution context carried across multi-app steps and persisted in
@@ -83,7 +87,11 @@ object WorkflowCheckpointCodec {
                 append("\"fileTargetPath\":").append(esc(s.fileTargetPath)).append(',')
                 append("\"requiresConfirmation\":").append(s.requiresConfirmation).append(',')
                 append("\"contextOutputKey\":").append(esc(s.contextOutputKey)).append(',')
-                append("\"contextInputKey\":").append(esc(s.contextInputKey))
+                append("\"contextInputKey\":").append(esc(s.contextInputKey)).append(',')
+                append("\"dependencies\":[").append(s.dependencies.joinToString(",") { esc(it) }).append("],")
+                append("\"verificationRequirement\":").append(esc(s.verificationRequirement)).append(',')
+                append("\"maxRetries\":").append(s.maxRetries).append(',')
+                append("\"canBatchNonUiPrep\":").append(s.canBatchNonUiPrep)
                 append('}')
             }
         }
@@ -147,6 +155,12 @@ object WorkflowCheckpointCodec {
                         requiresConfirmation = (o["requiresConfirmation"] as? Boolean) ?: false,
                         contextOutputKey = o.s("contextOutputKey").ifBlank { null },
                         contextInputKey = o.s("contextInputKey").ifBlank { null },
+                        dependencies = (o["dependencies"] as? List<*>)
+                            ?.mapNotNull { it?.toString()?.takeIf { dep -> dep.isNotBlank() } }
+                            .orEmpty(),
+                        verificationRequirement = o.s("verificationRequirement"),
+                        maxRetries = o.num("maxRetries")?.toInt() ?: 2,
+                        canBatchNonUiPrep = (o["canBatchNonUiPrep"] as? Boolean) ?: false,
                     )
                 )
             }
@@ -293,14 +307,61 @@ data class StepTaskRunResult(
 )
 
 /**
- * Long-horizon, unlimited-step execution engine for [PlannedStepTask].
+ * Thread-safe controller allowing in-flight dynamic task graph mutations while
+ * [StepExecutionEngine.executePlan] is actively running:
+ * - Append follow-up steps dynamically without restarting.
+ * - Replace incompatible pending steps when the user changes their mind mid-run.
+ * - Cancel specific pending steps (e.g. "Message mat bhej, sirf chat open kar").
+ * Completed and skipped steps are strictly preserved and NEVER repeated.
+ */
+class DynamicTaskGraphController {
+    internal sealed interface Mutation {
+        data class Append(val steps: List<ExecutionStep>, val reason: String) : Mutation
+        data class ReplacePending(val steps: List<ExecutionStep>, val reason: String) : Mutation
+        data class CancelPending(val reason: String, val predicate: (ExecutionStep) -> Boolean) : Mutation
+    }
+
+    private val queue = ConcurrentLinkedQueue<Mutation>()
+
+    @Volatile
+    var lastAppliedMutationReason: String? = null
+        internal set
+
+    fun appendSteps(steps: List<ExecutionStep>, reason: String = "Dynamic step append") {
+        if (steps.isNotEmpty()) queue.add(Mutation.Append(steps, reason))
+    }
+
+    fun replacePendingSteps(newPendingSteps: List<ExecutionStep>, reason: String = "Dynamic plan update") {
+        queue.add(Mutation.ReplacePending(newPendingSteps, reason))
+    }
+
+    fun cancelPendingMatching(reason: String, predicate: (ExecutionStep) -> Boolean) {
+        queue.add(Mutation.CancelPending(reason, predicate))
+    }
+
+    internal fun drainMutations(): List<Mutation> {
+        val drained = mutableListOf<Mutation>()
+        while (true) {
+            val next = queue.poll() ?: break
+            drained.add(next)
+        }
+        return drained
+    }
+}
+
+/**
+ * Long-horizon, unlimited-step dynamic execution engine for [PlannedStepTask].
  *
  * Capabilities:
  * - Zero artificial step limit — executes arbitrarily long multi-app workflows end to end.
+ * - Dynamic in-flight task graph updates via [DynamicTaskGraphController] (append, replace pending,
+ *   cancel incompatible pending steps mid-run without restarting or repeating completed steps).
+ * - Explicit step dependency verification before step execution.
+ * - Concurrent batching for compatible independent non-UI preparation steps (`canBatchNonUiPrep`),
+ *   while strictly serializing all UI interactions.
  * - Carries [WorkflowExecutionContext] across every app transition (files, links, captions, packages).
  * - Preserves independent Normal Execution Interval (dynamic via [normalIntervalMsProvider])
  *   separate from Waiting Operation Interval (used inside wait steps).
- * - Never repeats already [StepStatus.COMPLETED] or [StepStatus.SKIPPED] steps on resume/recovery.
  * - Persists durable checkpoints via [onCheckpoint] so interrupted workflows resume from the
  *   exact next incomplete action.
  * - Supports explicit user confirmation gates ONLY when genuinely required for consequential actions.
@@ -323,6 +384,7 @@ class StepExecutionEngine(
     suspend fun executePlan(
         task: PlannedStepTask,
         initialContext: WorkflowExecutionContext = WorkflowExecutionContext(originalObjective = task.originalCommand),
+        dynamicController: DynamicTaskGraphController? = null,
         onStateChanged: (StepExecutionOverlayState) -> Unit,
     ): StepTaskRunResult {
         val steps = task.steps.toMutableList()
@@ -356,10 +418,71 @@ class StepExecutionEngine(
             headline = "Starting ${steps.size} step${if (steps.size == 1) "" else "s"}…",
         )
 
+        fun applyDynamicMutations(currentIndex: Int) {
+            val mutations = dynamicController?.drainMutations().orEmpty()
+            if (mutations.isEmpty()) return
+            for (mutation in mutations) {
+                when (mutation) {
+                    is DynamicTaskGraphController.Mutation.Append -> {
+                        val existingIds = steps.map { it.id }.toMutableSet()
+                        val normalized = mutation.steps.mapIndexed { offset, s ->
+                            val uniqueId = if (s.id in existingIds) "dyn_add_${steps.size + offset + 1}_${s.id}" else s.id
+                            existingIds.add(uniqueId)
+                            s.copy(id = uniqueId, status = StepStatus.PENDING)
+                        }
+                        steps.addAll(normalized)
+                        dynamicController?.lastAppliedMutationReason = mutation.reason
+                    }
+                    is DynamicTaskGraphController.Mutation.ReplacePending -> {
+                        // Strictly preserve all completed/skipped steps before currentIndex; replace only pending tail.
+                        val preserved = steps.take(currentIndex).toMutableList()
+                        val existingIds = preserved.map { it.id }.toMutableSet()
+                        val replacement = mutation.steps.mapIndexed { offset, s ->
+                            val uniqueId = if (s.id in existingIds) "dyn_rep_${preserved.size + offset + 1}_${s.id}" else s.id
+                            existingIds.add(uniqueId)
+                            s.copy(id = uniqueId, status = StepStatus.PENDING)
+                        }
+                        steps.clear()
+                        steps.addAll(preserved)
+                        steps.addAll(replacement)
+                        dynamicController?.lastAppliedMutationReason = mutation.reason
+                    }
+                    is DynamicTaskGraphController.Mutation.CancelPending -> {
+                        for (j in currentIndex until steps.size) {
+                            val candidate = steps[j]
+                            if (candidate.status == StepStatus.PENDING && mutation.predicate(candidate)) {
+                                steps[j] = candidate.copy(
+                                    status = StepStatus.SKIPPED,
+                                    detail = mutation.reason,
+                                )
+                            }
+                        }
+                        dynamicController?.lastAppliedMutationReason = mutation.reason
+                    }
+                }
+            }
+            emit(
+                running = true,
+                completed = false,
+                hasFailure = false,
+                headline = dynamicController?.lastAppliedMutationReason ?: "Updated execution plan",
+            )
+        }
+
+        fun areDependenciesSatisfied(step: ExecutionStep): Boolean {
+            if (step.dependencies.isEmpty()) return true
+            return step.dependencies.all { depId ->
+                depId in context.verifiedStepIds ||
+                    steps.any { it.id == depId && (it.status == StepStatus.COMPLETED || it.status == StepStatus.SKIPPED) }
+            }
+        }
+
         var idx = 0
         var lastDetail = ""
         try {
-            while (idx < steps.size) {
+            while (true) {
+                applyDynamicMutations(idx)
+                if (idx >= steps.size) break
                 currentCoroutineContext().ensureActive()
                 val current = steps[idx]
 
@@ -373,6 +496,119 @@ class StepExecutionEngine(
                     }
                     idx++
                     continue
+                }
+
+                // Step dependency guard
+                if (!areDependenciesSatisfied(current)) {
+                    val missing = current.dependencies.filterNot { depId ->
+                        depId in context.verifiedStepIds ||
+                            steps.any { it.id == depId && (it.status == StepStatus.COMPLETED || it.status == StepStatus.SKIPPED) }
+                    }
+                    steps[idx] = current.copy(
+                        status = StepStatus.FAILED,
+                        detail = "Unmet step dependencies: ${missing.joinToString()}",
+                    )
+                    onCheckpoint?.invoke(currentTaskSnapshot(), context, "FAILED")
+                    val failedState = emit(
+                        running = false,
+                        completed = false,
+                        hasFailure = true,
+                        headline = "Dependency unmet for ${current.title}",
+                    )
+                    return StepTaskRunResult(
+                        completed = false,
+                        finalState = failedState,
+                        summary = "Step '${current.title}' blocked by unmet dependencies: ${missing.joinToString()}",
+                        context = context,
+                    )
+                }
+
+                // Action batching: execute contiguous independent non-UI preparation steps concurrently
+                // while keeping ALL UI interactions strictly serialized!
+                if (current.canBatchNonUiPrep &&
+                    current.mode == StepExecutionMode.DIRECT &&
+                    !current.requiresConfirmation &&
+                    current.actionKind != StepActionKind.USER_CONFIRMATION_GATE
+                ) {
+                    val batchIndices = mutableListOf(idx)
+                    val batchIds = mutableSetOf(current.id)
+                    var lookAhead = idx + 1
+                    while (lookAhead < steps.size) {
+                        val nextStep = steps[lookAhead]
+                        val isCompatiblePrep = nextStep.status == StepStatus.PENDING &&
+                            nextStep.canBatchNonUiPrep &&
+                            nextStep.mode == StepExecutionMode.DIRECT &&
+                            !nextStep.requiresConfirmation &&
+                            nextStep.actionKind != StepActionKind.USER_CONFIRMATION_GATE &&
+                            nextStep.dependencies.none { it in batchIds } &&
+                            areDependenciesSatisfied(nextStep)
+                        if (!isCompatiblePrep) break
+                        batchIndices.add(lookAhead)
+                        batchIds.add(nextStep.id)
+                        lookAhead++
+                    }
+                    if (batchIndices.size >= 2) {
+                        batchIndices.forEach { bIdx ->
+                            steps[bIdx] = steps[bIdx].copy(status = StepStatus.RUNNING)
+                        }
+                        emit(
+                            running = true,
+                            completed = false,
+                            hasFailure = false,
+                            headline = "Batching ${batchIndices.size} independent prep steps…",
+                        )
+                        val batchResults = coroutineScope {
+                            batchIndices.map { bIdx ->
+                                async {
+                                    bIdx to contextualExecutor.executeStep(steps[bIdx], context)
+                                }
+                            }.awaitAll()
+                        }
+                        var batchFailureDetail: String? = null
+                        for ((bIdx, outcome) in batchResults) {
+                            val step = steps[bIdx]
+                            if (outcome.success) {
+                                outcome.contextUpdates.forEach { (k, v) -> context.putArtifact(k, v) }
+                                outcome.discoveredFile?.let { file ->
+                                    val outKey = step.contextOutputKey ?: "latest_download"
+                                    context.verifiedFiles[outKey] = file
+                                    context.putArtifact(outKey, file.uriOrPath)
+                                }
+                                steps[bIdx] = step.copy(
+                                    status = StepStatus.COMPLETED,
+                                    mode = outcome.modeUsed,
+                                    detail = outcome.detail,
+                                )
+                                context.verifiedStepIds.add(step.id)
+                                lastDetail = outcome.detail
+                            } else {
+                                steps[bIdx] = step.copy(
+                                    status = StepStatus.FAILED,
+                                    mode = outcome.modeUsed,
+                                    detail = outcome.detail,
+                                )
+                                if (batchFailureDetail == null) batchFailureDetail = outcome.detail
+                            }
+                        }
+                        if (batchFailureDetail != null) {
+                            onCheckpoint?.invoke(currentTaskSnapshot(), context, "FAILED")
+                            val failedState = emit(
+                                running = false,
+                                completed = false,
+                                hasFailure = true,
+                                headline = "Prep batch failed: ${batchFailureDetail.take(56)}",
+                            )
+                            return StepTaskRunResult(
+                                completed = false,
+                                finalState = failedState,
+                                summary = batchFailureDetail,
+                                context = context,
+                            )
+                        }
+                        onCheckpoint?.invoke(currentTaskSnapshot(), context, "RUNNING")
+                        idx += batchIndices.size
+                        continue
+                    }
                 }
 
                 // Explicit confirmation gate ONLY when genuinely required (consequential submissions/publishes/deletes).
@@ -436,19 +672,20 @@ class StepExecutionEngine(
                     headline = "Step ${idx + 1}/${steps.size}: ${current.title}",
                 )
 
+                val effectiveMaxRetries = current.maxRetries.coerceIn(0, maxUiRecoveryRetries.coerceAtLeast(current.maxRetries))
                 var outcome = contextualExecutor.executeStep(steps[idx], context)
                 var recoveryAttempt = 0
                 while (!outcome.success &&
                     outcome.fallbackReplacementSteps.isEmpty() &&
                     (outcome.modeUsed == StepExecutionMode.ACCESSIBILITY_UI || outcome.isRecoverableFailure) &&
-                    recoveryAttempt < maxUiRecoveryRetries
+                    recoveryAttempt < effectiveMaxRetries
                 ) {
                     recoveryAttempt++
                     emit(
                         running = true,
                         completed = false,
                         hasFailure = false,
-                        headline = "Recovering step ${idx + 1}/${steps.size}: ${current.title} (try $recoveryAttempt/$maxUiRecoveryRetries)…",
+                        headline = "Recovering step ${idx + 1}/${steps.size}: ${current.title} (try $recoveryAttempt/$effectiveMaxRetries)…",
                     )
                     delay(140L)
                     currentCoroutineContext().ensureActive()

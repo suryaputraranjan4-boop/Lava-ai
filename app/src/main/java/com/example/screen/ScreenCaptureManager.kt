@@ -21,14 +21,19 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -41,6 +46,7 @@ data class CapturedScreenFrame(
     val bitmap: Bitmap,
     val jpegBytes: ByteArray,
     val metadata: ScreenFrameMetadata,
+    val frameVersion: Long = 0L,
 )
 
 /**
@@ -62,6 +68,16 @@ class ScreenCaptureManager(
 
     private val _latestFrame = MutableStateFlow<CapturedScreenFrame?>(null)
     val latestFrame: StateFlow<CapturedScreenFrame?> = _latestFrame.asStateFlow()
+
+    // Bounded shared frame distributor (replay=1, drop-oldest) so OpenCV and OCR
+    // consume the exact same MediaProjection frame in parallel with zero duplicate captures.
+    private val frameVersionCounter = AtomicLong(0L)
+    private val _sharedFrames = MutableSharedFlow<CapturedScreenFrame>(
+        replay = 1,
+        extraBufferCapacity = 1,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    val sharedFrames: SharedFlow<CapturedScreenFrame> = _sharedFrames.asSharedFlow()
 
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
@@ -316,14 +332,17 @@ class ScreenCaptureManager(
                 capturedHeightPx = croppedBitmap.height,
             )
 
+            val version = frameVersionCounter.incrementAndGet()
             val frame = CapturedScreenFrame(
                 bitmap = croppedBitmap,
                 jpegBytes = jpegBytes,
                 metadata = meta,
+                frameVersion = version,
             )
 
             lastCapturedTimestampMs = nowMs
             _latestFrame.value = frame
+            _sharedFrames.tryEmit(frame)
             pendingCapture.getAndSet(null)?.complete(frame)
             onFrameCaptured(frame)
         } catch (e: Exception) {

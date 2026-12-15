@@ -21,12 +21,17 @@ import com.example.execution.WaitingCompletionClassifier
 import com.example.execution.WaitingEnvironmentProbe
 import com.example.execution.WaitingEvaluation
 import com.example.execution.WaitingProbeSnapshot
+import com.example.execution.WaitingSignalEvent
+import com.example.execution.WaitingSignalKind
 import com.example.execution.WorkflowCheckpointCodec
 import com.example.execution.WorkflowExecutionContext
 import com.example.model.InstalledAppInfo
 import com.example.model.LavaPreferences
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -773,6 +778,86 @@ class LongHorizonWaitingExecutionTest {
         assertEquals(StepActionKind.USER_CONFIRMATION_GATE, steps[6].actionKind)
         assertTrue(steps[6].requiresConfirmation)
         assertEquals(StepActionKind.NOTIFY_USER, steps[7].actionKind)
+    }
+
+    @Test
+    fun eventBasedWaiting_wakesImmediatelyOnAccessibilityOrNotificationSignalWithoutSleepingFullInterval() = runTest {
+        val events = MutableSharedFlow<WaitingSignalEvent>(extraBufferCapacity = 4)
+        var screenText = "Downloading 45%"
+        var clock = 0L
+
+        val monitor = IntelligentWaitingMonitor(
+            probe = WaitingEnvironmentProbe {
+                WaitingProbeSnapshot(
+                    foregroundPackage = "com.android.chrome",
+                    visibleTexts = listOf(screenText),
+                )
+            },
+            waitingIntervalMsProvider = { 10_000L },
+            nowProvider = { clock },
+            delayFn = { clock += it },
+            eventFlow = events,
+        )
+
+        val waiterDeferred = async {
+            monitor.awaitCompletion(
+                WaitConditionSpec(
+                    operationKind = WaitOperationKind.UI_CONDITION,
+                    expectedTextOrButton = "Download complete",
+                )
+            )
+        }
+
+        // Yield once so monitor subscribes to eventFlow, then emit completion signal!
+        yield()
+        screenText = "Download complete"
+        events.tryEmit(
+            WaitingSignalEvent(
+                kind = WaitingSignalKind.ACCESSIBILITY_WINDOW,
+                packageName = "com.android.chrome",
+                detail = "Download complete",
+            )
+        )
+
+        val result = waiterDeferred.await()
+        assertTrue(result.completed)
+        assertEquals("Download complete", result.matchedElementText)
+        assertEquals("Expected immediate event wakeup without fallback polling", 1, result.eventWakeupCount)
+        assertEquals(0, result.fallbackPollCount)
+    }
+
+    @Test
+    fun hindiAndHinglishTimeAndWaitingCommands_parseCleanlyWithoutMistakingReminderForChat() {
+        val now2Pm = utcTime(2026, Calendar.DECEMBER, 15, 14, 0)
+
+        // 1. "Ek minute baad batana." -> fast local 60s wait + notify user
+        assertFalse(StepExecutionPlanner.requiresAiIntentUnderstanding("Ek minute baad batana.", installedApps))
+        val ekMinPlan = requireActionPlan("Ek minute baad batana.", nowMs = now2Pm)
+        assertEquals(2, ekMinPlan.steps.size)
+        assertEquals(StepActionKind.WAIT_FOR_TIME, ekMinPlan.steps[0].actionKind)
+        assertEquals(60_000L, ekMinPlan.steps[0].waitMs)
+        assertEquals(StepActionKind.NOTIFY_USER, ekMinPlan.steps[1].actionKind)
+
+        // 2. "Teen baje pandrah minute par remind karna." -> 3:15 PM absolute clock wait + notify
+        val threeFifteenPlan = requireActionPlan("Teen baje pandrah minute par remind karna.", nowMs = now2Pm)
+        assertEquals(2, threeFifteenPlan.steps.size)
+        assertEquals(StepActionKind.WAIT_FOR_TIME, threeFifteenPlan.steps[0].actionKind)
+        assertEquals(TimeWaitMode.ABSOLUTE_CLOCK_TIME, threeFifteenPlan.steps[0].timeWaitMode)
+        assertEquals(utcTime(2026, Calendar.DECEMBER, 15, 15, 15), threeFifteenPlan.steps[0].targetEpochMs)
+        assertEquals(StepActionKind.NOTIFY_USER, threeFifteenPlan.steps[1].actionKind)
+
+        // 3. "Jab download complete ho jaye tab open karna." -> WAIT_FOR_OPERATION (FILE_DOWNLOAD) + open step
+        val dlPlan = requireActionPlan("Jab download complete ho jaye tab open karna.", nowMs = now2Pm)
+        assertTrue(dlPlan.steps.size >= 2)
+        assertEquals(StepActionKind.WAIT_FOR_OPERATION, dlPlan.steps[0].actionKind)
+        assertEquals(WaitOperationKind.FILE_DOWNLOAD, dlPlan.steps[0].waitOperationKind)
+        assertTrue(dlPlan.steps[1].dependencies.contains(dlPlan.steps[0].id))
+
+        // 4. "Jab YouTube video load ho jaye tab next step karna." -> WAIT_FOR_CONDITION + dependent next step
+        val ytWaitPlan = requireActionPlan("Jab YouTube video load ho jaye tab next step karna.", nowMs = now2Pm)
+        assertTrue(ytWaitPlan.steps.size >= 2)
+        assertEquals(StepActionKind.WAIT_FOR_CONDITION, ytWaitPlan.steps[0].actionKind)
+        assertTrue(ytWaitPlan.steps[1].dependencies.contains(ytWaitPlan.steps[0].id))
     }
 
     // -------------------------------------------------------------------------

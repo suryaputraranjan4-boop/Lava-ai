@@ -79,6 +79,10 @@ data class ExecutionStep(
     val requiresConfirmation: Boolean = false,
     val contextOutputKey: String? = null,
     val contextInputKey: String? = null,
+    val dependencies: List<String> = emptyList(),
+    val verificationRequirement: String = "",
+    val maxRetries: Int = 2,
+    val canBatchNonUiPrep: Boolean = false,
 )
 
 data class PlannedStepTask(
@@ -111,6 +115,27 @@ sealed interface CommandClassification {
     data object NormalChat : CommandClassification
     data class ActionPlan(val task: PlannedStepTask) : CommandClassification
 }
+
+data class ContaminatedPayloadDetection(
+    val rawPayload: String,
+    val cleanFirstText: String,
+    val trailingCommand: String,
+    val fallbackTailSteps: List<ExecutionStep>,
+    val requiresSemanticReplan: Boolean = true,
+)
+
+enum class MidExecutionModificationKind {
+    NONE,
+    REPLACE_PENDING_PLAN,
+    CANCEL_SEND_KEEP_CHAT,
+    APPEND_STEPS,
+}
+
+data class MidExecutionModificationIntent(
+    val kind: MidExecutionModificationKind,
+    val replacementSteps: List<ExecutionStep> = emptyList(),
+    val reason: String = "",
+)
 
 /**
  * Distinguishes normal conversational chat from actionable device commands across English,
@@ -404,7 +429,7 @@ object StepExecutionPlanner {
         if (containsExplicitActionCue(lower)) return true
 
         val hasHindiActionVerb = Regex(
-            """\b(?:kholo|khol\s+do|khol\s*ke|kholkar|bhejo|bhej\s+do|send\s+karo|search\s+karo|chalao|chala\s+do|laga\s+do|dekho|nikalo|dabao|likho)\b""",
+            """\b(?:kholo|khol|khol\s+do|khol\s*ke|kholkar|bhejo|bhej|bhej\s+do|send\s+karo|search\s+kar(?:o|\s+do|\s+dena)?|chalao|chala\s+d[eo]|laga\s+do|dekho|nikalo|dabao|likho|open\s+kar(?:na|o|do)?|check\s+kar(?:na|o|do)?|batana|bata\s+do|remind\s+karna)\b""",
             RegexOption.IGNORE_CASE,
         ).containsMatchIn(lower)
         if (hasHindiActionVerb) return true
@@ -416,11 +441,13 @@ object StepExecutionPlanner {
     }
 
     /**
-     * Returns true when a user utterance is a compound / multi-action / natural-language command
-     * that should go through AI semantic intent understanding FIRST (to truly understand what
-     * the user wants before breaking into steps), while keeping:
-     * - pure casual conversation at 0ms overhead (returns false), and
-     * - simple single-step commands ("Open YouTube", "Go back", "Scroll down") instant (<5ms local).
+     * Hybrid NLP router:
+     * - Pure casual chat -> false (0ms overhead).
+     * - Simple single-step direct actions ("Open YouTube", "Go back", "Scroll down", "Call Rahul")
+     *   and clean scheduled time reminders ("Ek minute baad batana", "Teen baje pandrah minute par remind karna")
+     *   -> false (instant <5ms local deterministic path).
+     * - Complex, multi-action, colloquial Hindi/Hinglish, jumbled, conditional, or correction commands
+     *   -> true (Gemini semantic intent understanding handles them FIRST; local parsing serves as offline fallback).
      */
     fun requiresAiIntentUnderstanding(
         rawInput: String,
@@ -433,14 +460,28 @@ object StepExecutionPlanner {
         val normalized = stripWakeAndPoliteness(normalizeDevanagariKeywords(trimmed))
         val lower = normalized.lowercase(Locale.US)
 
-        // Single clean action with no compound markers stays instant local (<5ms).
+        // Clean pure time reminders ("Ek minute baad batana", "Teen baje pandrah minute par remind karna")
+        // resolve instantaneously and accurately via local NaturalTimeParser.
+        val pureTimeDirective = NaturalTimeParser.parseDirective(normalized)
+        if (pureTimeDirective != null && pureTimeDirective.isReminderOnly) {
+            return false
+        }
+
+        // Colloquial Hindi/Hinglish/correction/conditional cues benefit strongly from semantic NLU first.
+        val hasColloquialOrComplexNluCue = Regex(
+            """\b(?:bhai|yaar|bro|nahi\s+ruk|ruko|mat\s+bhej|sirf|chala\s+de|kar\s+dena|pehla|first\s+video|check\s+karna|jab\s+.+\s+tab|ho\s+jaye)\b""",
+            RegexOption.IGNORE_CASE,
+        ).containsMatchIn(lower)
+        if (hasColloquialOrComplexNluCue) return true
+
+        // Multi-action / compound commands -> semantic NLU first!
         val hasCompoundConnector = strongSequenceSplitRegex.containsMatchIn(normalized) ||
             softConjunctionRegex.containsMatchIn(normalized) ||
             Regex("""\b(?:then|than|after|next|uske\s+baad|phir|fir|aur)\b""", RegexOption.IGNORE_CASE)
                 .containsMatchIn(lower)
         if (hasCompoundConnector) return true
 
-        // Multiple distinct installed app names mentioned in one utterance -> understand semantically first!
+        // Multiple distinct installed app names mentioned in one utterance -> semantic NLU first!
         val matchedAppsCount = installedApps
             .asSequence()
             .map { it.label.trim().lowercase(Locale.US) }
@@ -449,20 +490,22 @@ object StepExecutionPlanner {
             .count { label -> Regex("""\b${Regex.escape(label)}\b""").containsMatchIn(lower) }
         if (matchedAppsCount >= 2) return true
 
-        // Unmatched actionable freeform phrasing -> understand semantically first!
+        // Unmatched actionable freeform phrasing -> semantic NLU first!
         return classify(trimmed, installedApps) is CommandClassification.NormalChat
     }
 
     /**
-     * Last-line safety guard for live voice tool calls: if a live model accidentally passes a
-     * multi-step tail inside a `TypeText` payload (e.g. "anything and than open chrome and search anything"),
-     * cleanly extracts the pure first text ("anything") and the follow-up [ExecutionStep]s so the
-     * app NEVER types the next steps into a search box!
+     * Detects when a text/search typing payload is contaminated with trailing unrelated action commands
+     * (e.g. `"anything and than open chrome and search anything"`).
+     *
+     * Callers MUST reject the contaminated typing payload and re-plan semantically from the original
+     * user command via [FastAiCommandPlanner], using [ContaminatedPayloadDetection.fallbackTailSteps]
+     * ONLY as an offline/timeout fallback.
      */
-    fun splitContaminatedTypeText(
+    fun detectContaminatedTypePayload(
         rawText: String,
         installedApps: List<InstalledAppInfo>,
-    ): Pair<String, List<ExecutionStep>>? {
+    ): ContaminatedPayloadDetection? {
         val trimmed = rawText.trim()
         if (trimmed.isEmpty()) return null
         val normalized = normalizeDevanagariKeywords(trimmed)
@@ -480,9 +523,100 @@ object StepExecutionPlanner {
         val tailCommand = clauses.drop(1).joinToString(" and then ")
         val tailClassified = classify(tailCommand, installedApps)
         val tailSteps = (tailClassified as? CommandClassification.ActionPlan)?.task?.steps.orEmpty()
-        if (tailSteps.isEmpty()) return null
+        val tailLooksLikeAction = tailSteps.isNotEmpty() ||
+            leadingActionTriggerRegex.containsMatchIn(tailCommand) ||
+            hindiPostVerbClauseRegex.containsMatchIn(tailCommand)
+        if (!tailLooksLikeAction) return null
 
-        return firstText to tailSteps
+        return ContaminatedPayloadDetection(
+            rawPayload = trimmed,
+            cleanFirstText = firstText,
+            trailingCommand = tailCommand,
+            fallbackTailSteps = tailSteps,
+            requiresSemanticReplan = true,
+        )
+    }
+
+    /**
+     * Backward-compatible offline/fallback helper built on [detectContaminatedTypePayload].
+     */
+    fun splitContaminatedTypeText(
+        rawText: String,
+        installedApps: List<InstalledAppInfo>,
+    ): Pair<String, List<ExecutionStep>>? {
+        val detection = detectContaminatedTypePayload(rawText, installedApps) ?: return null
+        if (detection.fallbackTailSteps.isEmpty()) return null
+        return detection.cleanFirstText to detection.fallbackTailSteps
+    }
+
+    /**
+     * Detects mid-execution user corrections, cancellations of pending steps, or step additions
+     * (e.g. `"Nahi ruk, Chrome nahi YouTube khol."`, `"Message mat bhej, sirf chat open kar."`,
+     * `"Aur phir ..."`), enabling in-flight dynamic task graph updates without restarting or
+     * repeating completed steps.
+     */
+    fun detectMidExecutionModification(
+        rawInput: String,
+        activeTask: PlannedStepTask?,
+        installedApps: List<InstalledAppInfo> = emptyList(),
+    ): MidExecutionModificationIntent {
+        if (activeTask == null) return MidExecutionModificationIntent(MidExecutionModificationKind.NONE)
+        val trimmed = rawInput.trim()
+        if (trimmed.isEmpty()) return MidExecutionModificationIntent(MidExecutionModificationKind.NONE)
+        val normalized = stripWakeAndPoliteness(normalizeDevanagariKeywords(trimmed))
+        val lower = normalized.lowercase(Locale.US)
+
+        // Pattern A: "Message mat bhej, sirf chat open kar." / "Don't send the message, just open chat"
+        val cancelSendRegex = Regex(
+            """\b(?:mat\s+bhej(?:o|na)?|send\s+mat\s+kar(?:o|na)?|don'?t\s+send|do\s+not\s+send|bhejna\s+mat)\b""",
+            RegexOption.IGNORE_CASE,
+        )
+        if (cancelSendRegex.containsMatchIn(lower)) {
+            return MidExecutionModificationIntent(
+                kind = MidExecutionModificationKind.CANCEL_SEND_KEEP_CHAT,
+                reason = "User requested keeping chat open without sending message",
+            )
+        }
+
+        // Pattern B: "Nahi ruk, Chrome nahi YouTube khol." / "Not Chrome, open YouTube"
+        val negReplaceMatch = Regex(
+            """^(?:(?:nahi|no|wait|ruk|ruko|actually|arre)\s*[,.]?\s*)+(.+?)\s+(?:nahi|not)\s*[,.]?\s*(.+)$""",
+            RegexOption.IGNORE_CASE,
+        ).matchEntire(normalized)
+            ?: Regex(
+                """^(?:not\s+.+?\s*[,.]\s*)(.+)$""",
+                RegexOption.IGNORE_CASE,
+            ).matchEntire(normalized)
+        if (negReplaceMatch != null) {
+            val replacementClause = negReplaceMatch.groupValues.last().trim()
+            val classified = classify(replacementClause, installedApps)
+            if (classified is CommandClassification.ActionPlan && classified.task.steps.isNotEmpty()) {
+                return MidExecutionModificationIntent(
+                    kind = MidExecutionModificationKind.REPLACE_PENDING_PLAN,
+                    replacementSteps = classified.task.steps,
+                    reason = "User corrected target to: $replacementClause",
+                )
+            }
+        }
+
+        // Pattern C: "Aur phir ..." / "Also ..." / "And then ..." -> append to active task
+        val appendPrefix = Regex(
+            """^(?:aur\s+phir|aur\s+uske\s+baad|uske\s+baad|and\s+then|and\s+also|also|phir)\s+(.+)$""",
+            RegexOption.IGNORE_CASE,
+        ).matchEntire(normalized)
+        if (appendPrefix != null) {
+            val tail = appendPrefix.groupValues[1].trim()
+            val classified = classify(tail, installedApps)
+            if (classified is CommandClassification.ActionPlan && classified.task.steps.isNotEmpty()) {
+                return MidExecutionModificationIntent(
+                    kind = MidExecutionModificationKind.APPEND_STEPS,
+                    replacementSteps = classified.task.steps,
+                    reason = "Appended follow-up steps: $tail",
+                )
+            }
+        }
+
+        return MidExecutionModificationIntent(MidExecutionModificationKind.NONE)
     }
 
     private fun parseLeadingOrPureTimePlan(
@@ -739,8 +873,8 @@ object StepExecutionPlanner {
         // I. Explicit in-app Search when an app was already opened in an earlier clause
         if (inheritedAppPkg != null || !inheritedAppLabel.isNullOrBlank()) {
             val cleanedClause = clean.replace(Regex("""^(?:usme|isme|usmein|ismein|there|inside(?:\s+it)?)\s+""", RegexOption.IGNORE_CASE), "").trim()
-            val searchOnly = Regex("""^(?:please\s+)?(?:search|find)\s+(?:karo\s+|kar\s+do\s+)?(?:for\s+)?(.+)$""", RegexOption.IGNORE_CASE).matchEntire(cleanedClause)
-                ?: Regex("""^(.+?)\s+(?:search|find|dhoondh|dhundh)\s+(?:karo|kar\s+do)$""", RegexOption.IGNORE_CASE).matchEntire(cleanedClause)
+            val searchOnly = Regex("""^(?:please\s+)?(?:search|find)\s+(?:karo\s+|kar\s+do\s+|kar\s+dena\s+|kar\s+)?(?:for\s+)?(.+)$""", RegexOption.IGNORE_CASE).matchEntire(cleanedClause)
+                ?: Regex("""^(.+?)\s+(?:search|find|dhoondh|dhundh)\s+(?:karo|kar\s+do|kar\s+dena|kar)$""", RegexOption.IGNORE_CASE).matchEntire(cleanedClause)
             if (searchOnly != null) {
                 val query = searchOnly.groupValues[1].trim().trimEnd('.', '!')
                 if (query.isNotEmpty() && !containsTrailingActionBoundary(query)) {
@@ -757,6 +891,49 @@ object StepExecutionPlanner {
                         includeOpenAppStep = false,
                     )
                 }
+            }
+        }
+
+        // I2. Hinglish colloquial "pehla video chala de" / "play first video" / "Wi-Fi check karna" / "sirf chat open kar"
+        val playFirstMatch = Regex(
+            """^(?:(?:pehla|first)\s+(video|result|song|item)|play\s+(?:the\s+)?first\s+(video|result|song))(?:\s+(?:chala\s+d[eo]|chalao|play\s+kar(?:o|do)?|khol(?:o|\s+do)?))?$""",
+            RegexOption.IGNORE_CASE,
+        ).matchEntire(clean)
+        if (playFirstMatch != null) {
+            val itemKind = playFirstMatch.groupValues[1].ifBlank { playFirstMatch.groupValues[2] }.ifBlank { "video" }
+            return listOf(
+                ExecutionStep(
+                    id = "s_play_first",
+                    index = 1,
+                    title = "Play first $itemKind",
+                    actionKind = StepActionKind.TAP_ELEMENT,
+                    mode = StepExecutionMode.ACCESSIBILITY_UI,
+                    detail = "Select first visible $itemKind result",
+                    targetElementQuery = "first $itemKind",
+                    targetPackage = inheritedAppPkg,
+                )
+            )
+        }
+
+        val checkSettingMatch = Regex(
+            """^([A-Za-z0-9\-\s]{2,28}?)\s+check\s+(?:karna|karo|kar\s+do|kar\s+lo|kar)$""",
+            RegexOption.IGNORE_CASE,
+        ).matchEntire(clean)
+        if (checkSettingMatch != null) {
+            val target = checkSettingMatch.groupValues[1].trim()
+            if (target.isNotEmpty()) {
+                return listOf(
+                    ExecutionStep(
+                        id = "s_check_ui",
+                        index = 1,
+                        title = "Check $target",
+                        actionKind = StepActionKind.TAP_ELEMENT,
+                        mode = StepExecutionMode.ACCESSIBILITY_UI,
+                        detail = "Open/inspect $target",
+                        targetElementQuery = target,
+                        targetPackage = inheritedAppPkg,
+                    )
+                )
             }
         }
 
@@ -820,6 +997,104 @@ object StepExecutionPlanner {
         timeZone: java.util.TimeZone,
     ): List<ExecutionStep>? {
         val lower = clean.lowercase(Locale.US)
+
+        // 0. Hinglish event/condition waiting ("Jab download complete ho jaye tab open karna",
+        //    "Jab YouTube video load ho jaye tab next step karna")
+        val jabTabMatch = Regex(
+            """^jab\s+(.+?)\s+(?:ho\s+jaye|complete\s+ho\s+jaye|khatam\s+ho\s+jaye|finish\s+ho\s+jaye|load\s+ho\s+jaye|ready\s+ho\s+jaye)\s+tab\s+(.+)$""",
+            RegexOption.IGNORE_CASE,
+        ).matchEntire(clean)
+        if (jabTabMatch != null) {
+            val condSubject = jabTabMatch.groupValues[1].trim()
+            val afterAction = jabTabMatch.groupValues[2].trim()
+            val fullCondLower = clean.lowercase(Locale.US)
+            val isDownloadOrOp = fullCondLower.contains("download") ||
+                fullCondLower.contains("install") ||
+                fullCondLower.contains("upload") ||
+                fullCondLower.contains("render") ||
+                fullCondLower.contains("generat")
+            val waitStep = if (isDownloadOrOp) {
+                val opKind = inferOperationKind(condSubject, lastOperationKind)
+                ExecutionStep(
+                    id = "s_wait_jab_op",
+                    index = 1,
+                    title = "Wait for ${opKind.name.lowercase(Locale.US).replace('_', ' ')}",
+                    actionKind = StepActionKind.WAIT_FOR_OPERATION,
+                    mode = StepExecutionMode.ACCESSIBILITY_UI,
+                    detail = "Event-first wait until $condSubject completes",
+                    waitOperationKind = opKind,
+                    textPayload = condSubject,
+                    targetPackage = inheritedAppPkg,
+                    contextOutputKey = preserveSpecificArtifactKey(lastArtifactKey, opKind),
+                )
+            } else {
+                val targetAppPkg = when {
+                    fullCondLower.contains("youtube") -> resolveInstalledApp("YouTube", installedApps)?.packageName ?: "com.google.android.youtube"
+                    else -> inheritedAppPkg
+                }
+                ExecutionStep(
+                    id = "s_wait_jab_cond",
+                    index = 1,
+                    title = "Wait until $condSubject is ready",
+                    actionKind = StepActionKind.WAIT_FOR_CONDITION,
+                    mode = StepExecutionMode.ACCESSIBILITY_UI,
+                    detail = "Event-first screen condition wait",
+                    waitOperationKind = WaitOperationKind.UI_CONDITION,
+                    waitConditionText = condSubject,
+                    targetElementQuery = condSubject,
+                    targetPackage = targetAppPkg,
+                    contextOutputKey = "matched_ui_condition",
+                )
+            }
+            val followSteps = when {
+                afterAction.lowercase(Locale.US).startsWith("open") -> listOf(
+                    ExecutionStep(
+                        id = "s_open_after_wait",
+                        index = 2,
+                        title = "Open completed file",
+                        actionKind = StepActionKind.TAP_ELEMENT,
+                        mode = StepExecutionMode.ACCESSIBILITY_UI,
+                        targetElementQuery = "Open",
+                        contextInputKey = waitStep.contextOutputKey,
+                        dependencies = listOf(waitStep.id),
+                    )
+                )
+                afterAction.lowercase(Locale.US).contains("next step") -> listOf(
+                    ExecutionStep(
+                        id = "s_notify_next_step",
+                        index = 2,
+                        title = "Proceed to next step",
+                        actionKind = StepActionKind.NOTIFY_USER,
+                        mode = StepExecutionMode.DIRECT,
+                        textPayload = "Condition ready ($condSubject) — proceeding to next step",
+                        contextInputKey = waitStep.contextOutputKey,
+                        dependencies = listOf(waitStep.id),
+                    )
+                )
+                else -> parseSingleCommandToSteps(
+                    clean = afterAction,
+                    installedApps = installedApps,
+                    inheritedAppPkg = inheritedAppPkg,
+                    inheritedAppLabel = inheritedAppLabel,
+                    lastArtifactKey = waitStep.contextOutputKey,
+                    lastOperationKind = waitStep.waitOperationKind,
+                    lastConditionText = condSubject,
+                    nowMs = nowMs,
+                    timeZone = timeZone,
+                ) ?: listOf(
+                    ExecutionStep(
+                        id = "s_notify_after_jab",
+                        index = 2,
+                        title = afterAction.take(40),
+                        actionKind = StepActionKind.NOTIFY_USER,
+                        mode = StepExecutionMode.DIRECT,
+                        textPayload = afterAction,
+                        dependencies = listOf(waitStep.id),
+                    )
+                )
+            }
+            return listOf(waitStep) + followSteps
+        }
 
         // 1. Wait until specific clock time or relative timer inside a multi-step chain
         //    e.g. "wait until 3:15 PM before sending it to Rahul on WhatsApp", "tell me after another one minute"
@@ -1770,9 +2045,9 @@ object StepExecutionPlanner {
     }
 
     private fun parseAppSearchSteps(clean: String, installedApps: List<InstalledAppInfo>): List<ExecutionStep>? {
-        // Hinglish multi-clause: "<App> kholo/khol ke/open karo aur <Query> search karo"
+        // Hinglish multi-clause: "<App> khol ke/khol do/khol bhai/kholo/khol/open karo aur <Query> search karo/kar/kar dena"
         val hiOpenAndSearch = Regex(
-            """^([A-Za-z0-9\s]{2,32}?)\s+(?:kholo|khol\s+do|khol\s*ke|kholkar|open\s+karo|chalu\s+karo)\s+(?:(?:aur|and|phir|fir|then)\s+)?(.+?)\s+(?:search|find|dhoondh|dhundh)\s*(?:karo|kar\s+do)?$""",
+            """^([A-Za-z0-9\s]{2,32}?)\s+(?:khol\s*ke|khol\s+do|kholkar|khol\s+(?:bhai|yaar)|kholo|khol|open\s+kar(?:o|na|do)?|chalu\s+karo)\s+(?:(?:aur|and|phir|fir|then)\s+)?(.+?)\s+(?:search|find|dhoondh|dhundh)\s*(?:kar\s+dena|kar\s+do|karo|kar)?$""",
             RegexOption.IGNORE_CASE,
         ).matchEntire(clean)
         if (hiOpenAndSearch != null) {
@@ -1783,9 +2058,9 @@ object StepExecutionPlanner {
             }
         }
 
-        // Hinglish: "<App> par/pe/mein <Query> search karo"
+        // Hinglish: "<App> par/pe/mein <Query> search karo/kar/kar dena"
         val hiAppSearch = Regex(
-            """^([A-Za-z0-9\s]{2,32}?)\s+(?:par|pe|mein|me)\s+(.+?)\s+(?:search|find|dhoondh|dhundh)\s*(?:karo|kar\s+do)?$""",
+            """^([A-Za-z0-9\s]{2,32}?)\s+(?:par|pe|mein|me)\s+(.+?)\s+(?:search|find|dhoondh|dhundh)\s*(?:karo|kar\s+do|kar\s+dena|kar)?$""",
             RegexOption.IGNORE_CASE,
         ).matchEntire(clean)
         if (hiAppSearch != null) {
@@ -1798,7 +2073,7 @@ object StepExecutionPlanner {
 
         // Hinglish reversed: "<App> par/pe/mein search karo <Query>"
         val hiAppSearchAfter = Regex(
-            """^([A-Za-z0-9\s]{2,32}?)\s+(?:par|pe|mein|me)\s+(?:search|find)\s+(?:karo|kar\s+do)\s+(.+)$""",
+            """^([A-Za-z0-9\s]{2,32}?)\s+(?:par|pe|mein|me)\s+(?:search|find)\s+(?:karo|kar\s+do|kar\s+dena|kar)\s+(.+)$""",
             RegexOption.IGNORE_CASE,
         ).matchEntire(clean)
         if (hiAppSearchAfter != null) {
@@ -1906,7 +2181,7 @@ object StepExecutionPlanner {
     }
 
     private fun parseOpenAppSteps(clean: String, installedApps: List<InstalledAppInfo>): List<ExecutionStep>? {
-        val hi = Regex("""^([A-Za-z0-9][A-Za-z0-9\s._-]{1,32}?)\s+(?:kholo|khol\s+do|open\s+karo|chalu\s+karo)$""", RegexOption.IGNORE_CASE)
+        val hi = Regex("""^([A-Za-z0-9][A-Za-z0-9\s._-]{1,32}?)\s+(?:khol\s+do|khol\s+(?:bhai|yaar)|kholo|khol|open\s+kar(?:o|na|do)?|chalu\s+karo)$""", RegexOption.IGNORE_CASE)
             .matchEntire(clean)
         if (hi != null) {
             val app = cleanAppNameQuery(hi.groupValues[1])
@@ -1956,12 +2231,12 @@ object StepExecutionPlanner {
     private val softConjunctionRegex = Regex("""\s+\b(?:and|aur)\b\s+""", RegexOption.IGNORE_CASE)
 
     private val leadingActionTriggerRegex = Regex(
-        """^(?:(?:please|now|ab|pehle|first|next|then|than|afterwards?|also|usme|isme|usmein|ismein|there)\s+)*(?:open|launch|start|go\s+to|switch\s+to|search|find|locate|tap|click|press|select|type|enter|write|scroll|send|message|msg|text|call|dial|go\s+back|go\s+home|press\s+back|press\s+home|close|band|wait|keep\s+waiting|monitor|download|install|upload|generate|create|research|prepare|organize|save|edit|crop|apply|share|attach|obtain|copy|paste|move|compress|zip|verify|publish|submit|confirm|ask|summarize|format|draft|compose|email|fill|log\s*in|tell\s+me|notify\s+me|remind\s+me|inform\s+me|alert\s+me|let\s+me\s+know|collect|complete)\b""",
+        """^(?:(?:please|now|ab|pehle|first|next|then|than|afterwards?|also|usme|isme|usmein|ismein|there)\s+)*(?:open|launch|start|go\s+to|switch\s+to|search|find|locate|tap|click|press|select|type|enter|write|scroll|send|message|msg|text|call|dial|go\s+back|go\s+home|press\s+back|press\s+home|close|band|wait|keep\s+waiting|monitor|download|install|upload|generate|create|research|prepare|organize|save|edit|crop|apply|share|attach|obtain|copy|paste|move|compress|zip|verify|publish|submit|confirm|ask|summarize|format|draft|compose|email|fill|log\s*in|tell\s+me|notify\s+me|remind\s+me|inform\s+me|alert\s+me|let\s+me\s+know|collect|complete|play)\b""",
         RegexOption.IGNORE_CASE,
     )
 
     private val hindiPostVerbClauseRegex = Regex(
-        """\b(?:kholo|khol\s+do|khol\s*ke|kholkar|open\s+karo|chalu\s+karo|search\s*karo|search\s+kar\s+do|find\s+karo|dhoondh\s*karo|bhejo|bhej\s+do|send\s+karo|send\s+kar\s+do|call\s+karo|call\s+kar\s+do|scroll\s+karo|tap\s+karo|click\s+karo|type\s+karo|likho|likh\s+do|dabao|daba\s+do)\b""",
+        """\b(?:kholo|khol(?:\s+bhai|\s+yaar)?|khol\s+do|khol\s*ke|kholkar|open\s+kar(?:o|na|do)?|chalu\s+karo|search\s*kar(?:o|\s+do|\s+dena)?|find\s+karo|dhoondh\s*karo|bhejo|bhej\s+do|send\s+karo|send\s+kar\s+do|call\s+karo|call\s+kar\s+do|scroll\s+karo|tap\s+karo|click\s+karo|type\s+karo|likho|likh\s+do|dabao|daba\s+do|chala\s+d[eo]|chalao|check\s+kar(?:na|o|do)?)\b""",
         RegexOption.IGNORE_CASE,
     )
 
@@ -2137,12 +2412,13 @@ object StepExecutionPlanner {
 
     private fun containsExplicitActionCue(lower: String): Boolean {
         val cues = listOf(
-            "open ", "launch ", "kholo", "khol ke", "kholkar", "search", "message", "msg",
+            "open ", "launch ", "kholo", "khol ", "khol ke", "kholkar", "search", "message", "msg",
             "whatsapp", "call ", "dial ", "tap ", "click ", "scroll ", "type ", "notification panel",
             "quick setting", "go back", "go home",
-            "wait ", "waiting ", "remind me", "notify me", "tell me after", "tell me when",
+            "wait ", "waiting ", "remind ", "notify me", "tell me after", "tell me when",
             "after ", "download", "install", "upload", "generate", "compress", "zip ", "attach",
             "share ", "create a folder", "move ", "verify ", "submit", "publish",
+            "batana", "bata do", "chala de", "check karna", "jab ", "baje", "minute baad",
         )
         return cues.any { lower.contains(it) }
     }
@@ -2167,10 +2443,19 @@ object StepExecutionPlanner {
     }
 
     private fun reindexSteps(steps: List<ExecutionStep>): List<ExecutionStep> {
+        val idMap = LinkedHashMap<String, String>(steps.size)
+        val newIds = steps.mapIndexed { idx, step ->
+            val newId = "step_${idx + 1}_${step.actionKind.name.lowercase(Locale.US)}"
+            if (step.id.isNotBlank() && !idMap.containsKey(step.id)) {
+                idMap[step.id] = newId
+            }
+            newId
+        }
         return steps.mapIndexed { idx, step ->
             step.copy(
-                id = "step_${idx + 1}_${step.actionKind.name.lowercase(Locale.US)}",
+                id = newIds[idx],
                 index = idx + 1,
+                dependencies = step.dependencies.map { depId -> idMap[depId] ?: depId },
             )
         }
     }

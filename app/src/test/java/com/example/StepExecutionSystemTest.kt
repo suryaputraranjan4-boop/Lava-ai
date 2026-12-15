@@ -1,8 +1,11 @@
 package com.example
 
 import com.example.execution.CommandClassification
+import com.example.execution.DynamicTaskGraphController
 import com.example.execution.ExecutionStep
 import com.example.execution.FastAiCommandPlanner
+import com.example.execution.MidExecutionModificationKind
+import com.example.execution.PlannedStepTask
 import com.example.execution.SingleStepExecutor
 import com.example.execution.StepActionKind
 import com.example.execution.StepExecutionEngine
@@ -430,5 +433,243 @@ class StepExecutionSystemTest {
                 LavaCommand.CommunicationOp(action = "call", recipient = "Rahul"),
             )
         )
+    }
+
+    @Test
+    fun hybridNlp_handlesColloquialHindiHinglishAndMidExecutionCorrections() {
+        // 1. "YouTube khol bhai, lo-fi beats search kar aur pehla video chala de."
+        val ytColloquial = "YouTube khol bhai, lo-fi beats search kar aur pehla video chala de."
+        assertTrue(StepExecutionPlanner.requiresAiIntentUnderstanding(ytColloquial, installedApps))
+        val ytPlan = StepExecutionPlanner.classify(ytColloquial, installedApps)
+        assertTrue(ytPlan is CommandClassification.ActionPlan)
+        val ytSteps = (ytPlan as CommandClassification.ActionPlan).task.steps
+        assertTrue(ytSteps.size >= 2)
+        assertEquals(StepActionKind.IN_APP_SEARCH_INTENT, ytSteps[0].actionKind)
+        assertEquals("com.google.android.youtube", ytSteps[0].targetPackage)
+        assertTrue(ytSteps[0].textPayload.orEmpty().contains("lo-fi beats", ignoreCase = true))
+        assertTrue(ytSteps.any { it.actionKind == StepActionKind.TAP_ELEMENT })
+
+        // 2. "Chrome pe weather search karo aur uske baad WhatsApp pe Rahul ko hi bhej do."
+        val chromeWa = "Chrome pe weather search karo aur uske baad WhatsApp pe Rahul ko hi bhej do."
+        assertTrue(StepExecutionPlanner.requiresAiIntentUnderstanding(chromeWa, installedApps))
+        val chromeWaPlan = StepExecutionPlanner.classify(chromeWa, installedApps) as CommandClassification.ActionPlan
+        assertTrue(chromeWaPlan.task.steps.size >= 2)
+        assertEquals(StepActionKind.OPEN_BROWSER_SEARCH_URL, chromeWaPlan.task.steps[0].actionKind)
+        assertEquals("weather", chromeWaPlan.task.steps[0].textPayload)
+        val waStep = chromeWaPlan.task.steps.firstOrNull { it.targetPackage == "com.whatsapp" }
+        assertTrue(waStep != null)
+        assertEquals("Rahul", waStep!!.recipient)
+
+        // 3. "Pehle Settings open karna, Wi-Fi check karna, phir YouTube par cricket highlights search kar dena."
+        val multiSettings = "Pehle Settings open karna, Wi-Fi check karna, phir YouTube par cricket highlights search kar dena."
+        assertTrue(StepExecutionPlanner.requiresAiIntentUnderstanding(multiSettings, installedApps))
+        val settingsPlan = StepExecutionPlanner.classify(multiSettings, installedApps) as CommandClassification.ActionPlan
+        assertTrue(settingsPlan.task.steps.size >= 3)
+        assertEquals(StepActionKind.OPEN_APP, settingsPlan.task.steps[0].actionKind)
+        assertEquals("com.android.settings", settingsPlan.task.steps[0].targetPackage)
+        assertTrue(
+            settingsPlan.task.steps.any {
+                it.targetElementQuery.orEmpty().contains("Wi-Fi", ignoreCase = true) ||
+                    it.title.contains("Wi-Fi", ignoreCase = true)
+            }
+        )
+        assertEquals(StepActionKind.IN_APP_SEARCH_INTENT, settingsPlan.task.steps.last().actionKind)
+        assertEquals("com.google.android.youtube", settingsPlan.task.steps.last().targetPackage)
+        assertTrue(settingsPlan.task.steps.last().textPayload.orEmpty().contains("cricket highlights", ignoreCase = true))
+
+        // 4. Mid-execution correction detection: "Nahi ruk, Chrome nahi YouTube khol."
+        val replaceIntent = StepExecutionPlanner.detectMidExecutionModification(
+            rawInput = "Nahi ruk, Chrome nahi YouTube khol.",
+            activeTask = chromeWaPlan.task,
+            installedApps = installedApps,
+        )
+        assertEquals(MidExecutionModificationKind.REPLACE_PENDING_PLAN, replaceIntent.kind)
+
+        // 5. Mid-execution send cancellation: "Message mat bhej, sirf chat open kar."
+        val cancelSend = StepExecutionPlanner.detectMidExecutionModification(
+            rawInput = "Message mat bhej, sirf chat open kar.",
+            activeTask = chromeWaPlan.task,
+            installedApps = installedApps,
+        )
+        assertEquals(MidExecutionModificationKind.CANCEL_SEND_KEEP_CHAT, cancelSend.kind)
+    }
+
+    @Test
+    fun contaminatedPayloadDetector_flagsSemanticReplanAndValidatesPlanSchemaAndStreamingPrep() {
+        val detection = StepExecutionPlanner.detectContaminatedTypePayload(
+            rawText = "lofi beats and then open whatsapp and message Rahul hi",
+            installedApps = installedApps,
+        )
+        assertTrue(detection != null)
+        assertTrue(detection!!.requiresSemanticReplan)
+        assertEquals("lofi beats", detection.cleanFirstText)
+
+        // Schema validation rejects cyclic dependencies and enforces confirmation on destructive delete!
+        val cyclicSteps = listOf(
+            ExecutionStep(id = "s1", index = 1, title = "Step 1", actionKind = StepActionKind.OPEN_APP, dependencies = listOf("s2")),
+            ExecutionStep(id = "s2", index = 2, title = "Step 2", actionKind = StepActionKind.OPEN_APP, dependencies = listOf("s1")),
+        )
+        val cyclicCheck = FastAiCommandPlanner.validatePlannedSteps(cyclicSteps)
+        assertFalse(cyclicCheck.isValid)
+
+        val deleteStep = listOf(
+            ExecutionStep(
+                id = "s1",
+                index = 1,
+                title = "Delete archive",
+                actionKind = StepActionKind.FILE_OPERATION,
+                fileAction = "delete",
+                requiresConfirmation = false,
+            )
+        )
+        val validatedDelete = FastAiCommandPlanner.validatePlannedSteps(deleteStep)
+        assertTrue(validatedDelete.isValid)
+        assertTrue(
+            "Destructive file delete must auto-enforce confirmation",
+            validatedDelete.sanitizedSteps.first().requiresConfirmation,
+        )
+
+        // Streaming provisional prep ONLY extracts safe reversible hints (never dispatches UI actions)
+        val prep = FastAiCommandPlanner.extractProvisionalPrep(
+            partialTranscript = "YouTube khol aur Chrome pe",
+            installedApps = installedApps,
+        )
+        assertTrue(prep.reversibleOnly)
+        assertTrue(prep.prefetchedPackages.contains("com.google.android.youtube"))
+        assertTrue(prep.prefetchedPackages.contains("com.android.chrome"))
+    }
+
+    @Test
+    fun dynamicTaskGraphController_supportsMidRunAppendReplaceCancelDependenciesAndNonUiPrepBatching() = runTest {
+        // Case A: Dynamic append & cancel pending send mid-execution without repeating completed step 1!
+        val controller = DynamicTaskGraphController()
+        val executedIds = mutableListOf<String>()
+        var openCount = 0
+
+        val initialPlan = PlannedStepTask(
+            id = "dyn_1",
+            originalCommand = "Open WhatsApp and message Rahul",
+            summaryTitle = "WhatsApp Rahul",
+            steps = listOf(
+                ExecutionStep(
+                    id = "s1_open",
+                    index = 1,
+                    title = "Open WhatsApp",
+                    actionKind = StepActionKind.OPEN_APP,
+                    targetPackage = "com.whatsapp",
+                ),
+                ExecutionStep(
+                    id = "s2_send",
+                    index = 2,
+                    title = "Send message to Rahul",
+                    actionKind = StepActionKind.CLICK_SEND_BUTTON,
+                    targetPackage = "com.whatsapp",
+                    recipient = "Rahul",
+                    textPayload = "Hi",
+                    dependencies = listOf("s1_open"),
+                ),
+            ),
+        )
+
+        val engine = StepExecutionEngine(
+            stepExecutor = SingleStepExecutor { step ->
+                executedIds.add(step.id)
+                if (step.id == "s1_open") {
+                    openCount++
+                    // Mid-run user says: "Message mat bhej, sirf chat open kar" + append new step!
+                    controller.cancelPendingMatching("User cancelled message send") {
+                        it.actionKind == StepActionKind.CLICK_SEND_BUTTON
+                    }
+                    controller.appendSteps(
+                        listOf(
+                            ExecutionStep(
+                                id = "s3_open_chat",
+                                index = 3,
+                                title = "Open Rahul chat",
+                                actionKind = StepActionKind.TAP_ELEMENT,
+                                targetElementQuery = "Rahul",
+                                dependencies = listOf("s1_open"),
+                            )
+                        ),
+                        reason = "Open chat only",
+                    )
+                }
+                StepOutcome(success = true, detail = "Executed ${step.id}")
+            },
+        )
+
+        val runResult = engine.executePlan(initialPlan, dynamicController = controller) {}
+        assertTrue(runResult.completed)
+        assertEquals(1, openCount) // Never repeated completed s1_open!
+        assertEquals(listOf("s1_open", "s3_open_chat"), executedIds)
+        assertEquals(StepStatus.SKIPPED, runResult.finalState.steps.first { it.id == "s2_send" }.status)
+        assertEquals(StepStatus.COMPLETED, runResult.finalState.steps.first { it.id == "s3_open_chat" }.status)
+
+        // Case B: Mid-run replacement ("Nahi ruk, Chrome nahi YouTube khol") preserves completed step
+        val replaceController = DynamicTaskGraphController()
+        val executedReplace = mutableListOf<String>()
+        val replacePlan = PlannedStepTask(
+            id = "dyn_2",
+            originalCommand = "Open Settings then Chrome",
+            summaryTitle = "Settings then Chrome",
+            steps = listOf(
+                ExecutionStep(id = "r1", index = 1, title = "Open Settings", actionKind = StepActionKind.OPEN_APP, targetPackage = "com.android.settings"),
+                ExecutionStep(id = "r2_chrome", index = 2, title = "Open Chrome", actionKind = StepActionKind.OPEN_APP, targetPackage = "com.android.chrome"),
+            ),
+        )
+        val replaceEngine = StepExecutionEngine(
+            stepExecutor = SingleStepExecutor { step ->
+                executedReplace.add(step.id)
+                if (step.id == "r1") {
+                    replaceController.replacePendingSteps(
+                        listOf(
+                            ExecutionStep(id = "r2_youtube", index = 2, title = "Open YouTube", actionKind = StepActionKind.OPEN_APP, targetPackage = "com.google.android.youtube")
+                        ),
+                        reason = "Switched to YouTube",
+                    )
+                }
+                StepOutcome(success = true, detail = "Done ${step.id}")
+            },
+        )
+        val replaceRes = replaceEngine.executePlan(replacePlan, dynamicController = replaceController) {}
+        assertTrue(replaceRes.completed)
+        assertEquals(listOf("r1", "r2_youtube"), executedReplace)
+
+        // Case C: Concurrent non-UI prep batching runs compatible DIRECT prep steps concurrently while serializing UI steps
+        var activeNonUi = 0
+        var maxConcurrentNonUi = 0
+        var activeUi = 0
+        var maxConcurrentUi = 0
+        val batchPlan = PlannedStepTask(
+            id = "dyn_batch",
+            originalCommand = "Prep then UI",
+            summaryTitle = "Batch prep then UI",
+            steps = listOf(
+                ExecutionStep(id = "p1", index = 1, title = "Prep 1", actionKind = StepActionKind.NOTIFY_USER, mode = StepExecutionMode.DIRECT, canBatchNonUiPrep = true),
+                ExecutionStep(id = "p2", index = 2, title = "Prep 2", actionKind = StepActionKind.NOTIFY_USER, mode = StepExecutionMode.DIRECT, canBatchNonUiPrep = true),
+                ExecutionStep(id = "u1", index = 3, title = "UI Tap 1", actionKind = StepActionKind.TAP_ELEMENT, mode = StepExecutionMode.ACCESSIBILITY_UI, targetElementQuery = "Play", dependencies = listOf("p1", "p2")),
+                ExecutionStep(id = "u2", index = 4, title = "UI Tap 2", actionKind = StepActionKind.TAP_ELEMENT, mode = StepExecutionMode.ACCESSIBILITY_UI, targetElementQuery = "Fullscreen", dependencies = listOf("u1")),
+            ),
+        )
+        val batchEngine = StepExecutionEngine(
+            stepExecutor = SingleStepExecutor { step ->
+                if (step.canBatchNonUiPrep) {
+                    activeNonUi++
+                    if (activeNonUi > maxConcurrentNonUi) maxConcurrentNonUi = activeNonUi
+                    delay(40L)
+                    activeNonUi--
+                } else {
+                    activeUi++
+                    if (activeUi > maxConcurrentUi) maxConcurrentUi = activeUi
+                    delay(20L)
+                    activeUi--
+                }
+                StepOutcome(success = true, detail = "Done ${step.id}")
+            },
+        )
+        val batchRes = batchEngine.executePlan(batchPlan) {}
+        assertTrue(batchRes.completed)
+        assertEquals(2, maxConcurrentNonUi)
+        assertEquals(1, maxConcurrentUi)
     }
 }

@@ -192,8 +192,15 @@ object NaturalTimeParser {
         RegexOption.IGNORE_CASE,
     )
 
+    // Matches Hindi/Hinglish word-number clock times:
+    // "Teen baje pandrah minute par remind karna", "saat baje", "3 baje 15 minute", "shaam teen baje"
+    private val hindiClockTimeRegex = Regex(
+        """\b(?:(subah|morning|shaam|sham|evening|raat|night|dopahar|afternoon)\s+)?($numberTokenPattern)\s+baje(?:\s+($numberTokenPattern)\s+(?:minutes?|mins?|min|minat))?\b""",
+        RegexOption.IGNORE_CASE,
+    )
+
     private val reminderLeadRegex = Regex(
-        """\b(?:tell\s+me|remind\s+me|notify\s+me|alert\s+me|inform\s+me|let\s+me\s+know|ping\s+me|batao|bata\s+dena|yaad\s+dila\s+dena|yaad\s+dilao)\b""",
+        """\b(?:tell\s+me|remind\s+me|remind\s+kar(?:na|o|do|dena)?|notify\s+me|alert\s+me|inform\s+me|let\s+me\s+know|ping\s+me|batao|batana|bata\s+do|bata\s+dena|yaad\s+dila\s+dena|yaad\s+dilao|yaad\s+dilana)\b""",
         RegexOption.IGNORE_CASE,
     )
 
@@ -282,13 +289,34 @@ object NaturalTimeParser {
         val clean = text.trim()
         if (clean.isEmpty()) return null
 
-        val match = clockTimeRegex.find(clean) ?: standaloneClockWithMeridiemRegex.find(clean) ?: return null
-        val rawHour = match.groupValues[1].toIntOrNull() ?: return null
-        val rawMinute = match.groupValues[2].takeIf { it.isNotBlank() }?.toIntOrNull() ?: 0
-        val meridiemRaw = match.groupValues[3].trim().lowercase(Locale.US).replace(".", "")
+        val stdMatch = clockTimeRegex.find(clean) ?: standaloneClockWithMeridiemRegex.find(clean)
+        val hindiMatch = if (stdMatch == null) hindiClockTimeRegex.find(clean) else null
+        if (stdMatch == null && hindiMatch == null) return null
 
-        // Guard against plain integers without colon AND without AM/PM (e.g. "at 3 files")
-        if (match.groupValues[2].isBlank() && meridiemRaw.isBlank()) return null
+        val matchedFullClause: String
+        val rawHour: Int
+        val rawMinute: Int
+        val meridiemRaw: String
+
+        if (stdMatch != null) {
+            matchedFullClause = stdMatch.value
+            rawHour = stdMatch.groupValues[1].toIntOrNull() ?: return null
+            rawMinute = stdMatch.groupValues[2].takeIf { it.isNotBlank() }?.toIntOrNull() ?: 0
+            meridiemRaw = stdMatch.groupValues[3].trim().lowercase(Locale.US).replace(".", "")
+            // Guard against plain integers without colon AND without AM/PM (e.g. "at 3 files")
+            if (stdMatch.groupValues[2].isBlank() && meridiemRaw.isBlank()) return null
+        } else {
+            val hm = hindiMatch!!
+            matchedFullClause = hm.value
+            val periodHint = hm.groupValues[1].trim().lowercase(Locale.US)
+            rawHour = parseNumberToken(hm.groupValues[2]) ?: return null
+            rawMinute = hm.groupValues[3].takeIf { it.isNotBlank() }?.let { parseNumberToken(it) } ?: 0
+            meridiemRaw = when (periodHint) {
+                "subah", "morning" -> "am"
+                "shaam", "sham", "evening", "raat", "night", "dopahar", "afternoon" -> "pm"
+                else -> ""
+            }
+        }
         if (rawMinute !in 0..59) return null
 
         val hasExplicitAmPm = meridiemRaw == "am" || meridiemRaw == "pm"
@@ -337,7 +365,7 @@ object NaturalTimeParser {
         }
 
         val formattedLabel = formatClockTime(finalTargetMs, timeZone)
-        val followUp = extractFollowUpAction(clean, match.value)
+        val followUp = extractFollowUpAction(clean, matchedFullClause)
         val isReminderOnly = followUp.isBlank() || isPureReminderPhrase(followUp)
         val reminderMsg = if (isReminderOnly) {
             "It is now $formattedLabel."
@@ -449,10 +477,13 @@ object NaturalTimeParser {
         val m = Regex(
             """(?:wait(?:\s+for)?|after(?:\s+another)?|in)\s+$numberTokenPattern\s+$unitPattern(?:\s+(?:and\s+)?$numberTokenPattern\s+$unitPattern)?""",
             RegexOption.IGNORE_CASE,
+        ).find(fullText) ?: Regex(
+            """\b$numberTokenPattern\s+$unitPattern\s+(?:baad|ruk\s*ke|ke\s+baad)\b""",
+            RegexOption.IGNORE_CASE,
         ).find(fullText) ?: return ""
         val before = fullText.substring(0, m.range.first).trim().trimEnd(',', ';')
         val after = fullText.substring(m.range.last + 1).trim()
-            .replace(Regex("""^(?:,|;|\band\s+then\b|\bthen\b|\band\b|\bbaad\b|\bke\s+baad\b)\s*""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""^(?:,|;|\band\s+then\b|\bthen\b|\band\b|\bbaad\b|\bke\s+baad\b|\bpar\b|\bpe\b)\s*""", RegexOption.IGNORE_CASE), "")
             .trim()
 
         if (after.isNotEmpty() && !isPureReminderPhrase(after)) {
@@ -483,7 +514,7 @@ object NaturalTimeParser {
         if (clean.isEmpty()) return true
         val stripped = clean
             .replace(reminderLeadRegex, "")
-            .replace(Regex("""\b(?:and|then|please|me|when|it|is|the|time|clock|reaches|becomes|passes|up|done|over|finished|ready|about|that|bata|dena|kar|do|hai)\b"""), "")
+            .replace(Regex("""\b(?:and|then|please|me|when|it|is|the|time|clock|reaches|becomes|passes|up|done|over|finished|ready|about|that|bata|batana|dena|kar|karna|do|hai|par|pe|mujhe)\b"""), "")
             .replace(Regex("""[^a-z0-9]"""), "")
         return stripped.isEmpty()
     }

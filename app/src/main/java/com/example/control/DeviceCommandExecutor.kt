@@ -29,6 +29,8 @@ import com.example.execution.WaitConditionSpec
 import com.example.execution.WaitOperationKind
 import com.example.execution.WaitingEnvironmentProbe
 import com.example.execution.WaitingProbeSnapshot
+import com.example.execution.WaitingSignalEvent
+import com.example.execution.WaitingSignalKind
 import com.example.execution.WorkflowExecutionContext
 import com.example.files.LavaFileManager
 import com.example.model.CommandExecutionResult
@@ -46,7 +48,11 @@ import com.example.screen.KavyaObservedScreen
 import com.example.screen.KavyaVisionInteractionEngine
 import com.example.screen.KavyaVisualAction
 import com.example.screen.KavyaVisualActionType
+import com.example.screen.ObservationStatus
 import com.example.screen.OpenCvUiMatcher
+import com.example.screen.PerceptionFusionEngine
+import com.example.screen.PerceptionFusionMerger
+import com.example.screen.PerceptionSource
 import com.example.screen.PerceptualScreenChangeTracker
 import com.example.screen.PixelBounds
 import com.example.screen.PrecisionCoordinateMapper
@@ -54,8 +60,13 @@ import com.example.screen.RecognitionLevel
 import com.example.screen.ScreenCaptureManager
 import com.example.screen.ScreenOcrRecognizer
 import com.example.screen.ShortLivedRecognitionCache
+import com.example.screen.SourceObservationBatch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.withContext
 import java.net.URLEncoder
 import java.util.Locale
@@ -489,18 +500,14 @@ class DeviceCommandExecutor(
             )
         }
 
-        val cheapRequested = cleanGoal.contains("cheap model", ignoreCase = true) ||
-            cleanGoal.contains("flash lite", ignoreCase = true) ||
-            cleanGoal.contains("fallback to cheap", ignoreCase = true)
-
         val targetQuery = HierarchicalTargetRecognizer.extractDirectTargetQuery(cleanGoal)
-        val beforeSnap = accessibility?.captureScreenStateSnapshot(geometry)
+        val (beforeSnap, initialAccessibilityNodes) = accessibility?.collectVisibleElementSnapshots(geometry)
+            ?: (null to emptyList())
         val initialPkg = beforeSnap?.activePackage.orEmpty()
         val initialScreenContext = beforeSnap?.screenContext
         val initialDigest = beforeSnap?.digest ?: 0
 
         var resolvedLiveNode: AccessibilityNodeInfo? = null
-        var cachedRankedSelectors: List<LearnedUiSelector>? = null
         var lazyObservation: KavyaObservedScreen? = null
 
         suspend fun ensureFreshObservation(forceNew: Boolean = skipLocalLevelsForRecovery): KavyaObservedScreen {
@@ -517,300 +524,251 @@ class DeviceCommandExecutor(
             return obs
         }
 
-        val outcome = HierarchicalTargetRecognizer.resolve(
-            tryLevel1Accessibility = {
-                if (skipLocalLevelsForRecovery || targetQuery == null || accessibility == null) {
-                    return@resolve null
-                }
-                val l1 = accessibility.findDirectTargetNode(targetQuery, geometry)
-                when (l1.status) {
-                    AccessibilityLookupStatus.UNIQUE_VERIFIED -> {
-                        val honestConfidence = l1.confidence.takeIf { it > 0f }
-                            ?: (l1.score / 155f).coerceIn(0.45f, 0.96f)
-                        if (honestConfidence >= HierarchicalTargetRecognizer.MIN_LOCAL_CONFIDENCE) {
-                            resolvedLiveNode = l1.matchedNode
-                        }
-                        HierarchicalRecognitionOutcome(
-                            verified = true,
-                            resolvedLevel = RecognitionLevel.LEVEL_1_ACCESSIBILITY,
-                            pixelX = l1.pixelX,
-                            pixelY = l1.pixelY,
-                            bounds = l1.bounds,
-                            matchedLabel = l1.matchedNodeLabel,
-                            viewIdResourceName = l1.viewIdResourceName,
-                            className = l1.className,
-                            hintText = l1.hintText,
-                            isSearchControl = l1.isSearchControl,
-                            canPerformNativeClick = l1.canPerformNativeClick,
-                            confidence = honestConfidence,
-                            reason = l1.reason,
-                        )
-                    }
-                    AccessibilityLookupStatus.AMBIGUOUS -> HierarchicalRecognitionOutcome(
-                        verified = false,
-                        resolvedLevel = RecognitionLevel.NONE,
-                        isAmbiguous = true,
-                        reason = l1.reason,
-                    )
-                    AccessibilityLookupStatus.NOT_FOUND -> HierarchicalRecognitionOutcome(
-                        verified = false,
-                        resolvedLevel = RecognitionLevel.NONE,
-                        reason = l1.reason,
-                    )
-                }
-            },
-            tryLevel2UiMemory = {
-                if (skipLocalLevelsForRecovery || targetQuery == null || accessibility == null || memoryStore == null || initialPkg.isBlank()) {
-                    return@resolve null
-                }
-                val ranked = withContext(Dispatchers.IO) {
-                    runCatching {
-                        memoryStore.findRankedSelectorsForTarget(
-                            appPackage = initialPkg,
-                            targetQuery = targetQuery,
-                            screenContext = initialScreenContext,
-                            isSearchIntent = AccessibilityUiMatcher.isSearchTargetQuery(targetQuery),
-                            includeStale = false,
-                        )
-                    }.getOrDefault(emptyList())
-                }
-                cachedRankedSelectors = ranked
-                if (ranked.isEmpty()) {
-                    return@resolve HierarchicalRecognitionOutcome(
-                        verified = false,
-                        resolvedLevel = RecognitionLevel.NONE,
-                        reason = "No active learned selector for \"$targetQuery\" in $initialPkg.",
-                    )
-                }
-                val l2 = accessibility.revalidateLearnedSelectorsLive(
-                    targetQuery = targetQuery,
-                    screenContext = initialScreenContext,
-                    learnedSelectors = ranked,
-                    geometry = geometry,
-                )
-                when (l2.status) {
-                    AccessibilityLookupStatus.UNIQUE_VERIFIED -> {
-                        resolvedLiveNode = l2.matchedNode
-                        HierarchicalRecognitionOutcome(
-                            verified = true,
-                            resolvedLevel = RecognitionLevel.LEVEL_2_UI_MEMORY,
-                            pixelX = l2.pixelX,
-                            pixelY = l2.pixelY,
-                            bounds = l2.bounds,
-                            matchedLabel = l2.matchedNodeLabel,
-                            viewIdResourceName = l2.viewIdResourceName,
-                            className = l2.className,
-                            hintText = l2.hintText,
-                            isSearchControl = l2.isSearchControl,
-                            canPerformNativeClick = l2.canPerformNativeClick,
-                            matchedSelectorId = l2.matchedSelectorId,
-                            staleSelectorIds = l2.staleSelectorIds,
-                            confidence = 0.94f,
-                            reason = l2.reason,
-                        )
-                    }
-                    AccessibilityLookupStatus.AMBIGUOUS -> HierarchicalRecognitionOutcome(
-                        verified = false,
-                        resolvedLevel = RecognitionLevel.NONE,
-                        isAmbiguous = true,
-                        matchedSelectorId = l2.matchedSelectorId,
-                        staleSelectorIds = l2.staleSelectorIds,
-                        reason = l2.reason,
-                    )
-                    AccessibilityLookupStatus.NOT_FOUND -> HierarchicalRecognitionOutcome(
-                        verified = false,
-                        resolvedLevel = RecognitionLevel.NONE,
-                        staleSelectorIds = l2.staleSelectorIds,
-                        reason = l2.reason,
-                    )
-                }
-            },
-            tryLevel3LocalOpenCv = {
-                if (skipLocalLevelsForRecovery || targetQuery == null || memoryStore == null || initialPkg.isBlank()) {
-                    return@resolve null
-                }
+        val outcome: HierarchicalRecognitionOutcome = run {
+            var localFailureContext = ""
+            var collectedStaleIds = emptyList<String>()
+
+            if (!skipLocalLevelsForRecovery && targetQuery != null) {
                 recognitionCache.get(initialPkg, initialDigest, targetQuery)?.let { cached ->
-                    if (cached.resolvedLevel == RecognitionLevel.LEVEL_3_LOCAL_OPENCV) {
-                        return@resolve cached
-                    }
+                    Log.i(RECOGNITION_TAG, "ShortLivedRecognitionCache hit for \"$targetQuery\" (${cached.resolvedLevel})")
+                    return@run cached
                 }
 
-                val visualCandidates = withContext(Dispatchers.IO) {
-                    val existing = cachedRankedSelectors.orEmpty().filter { !it.visualRefFileId.isNullOrBlank() }
-                    if (existing.isNotEmpty()) {
-                        existing
-                    } else {
+                // Acquire ONE shared MediaProjection frame (if Screen Sharing is active) so
+                // Accessibility, UI Memory, OpenCV, and OCR run in PARALLEL on the same frameVersion.
+                val obs = ensureFreshObservation(forceNew = false)
+                val sharedFrame = obs.frame
+                val frameVersion = sharedFrame?.frameVersion ?: 0L
+                val activePkg = obs.foregroundPackage.takeIf { it.isNotBlank() && it != "unknown" } ?: initialPkg
+                val activeContext = obs.screenContext.takeIf { it.isNotBlank() && it != "unknown" } ?: initialScreenContext.orEmpty()
+
+                val rankedSelectors: List<LearnedUiSelector> = if (memoryStore != null && activePkg.isNotBlank()) {
+                    withContext(Dispatchers.IO) {
                         runCatching {
                             memoryStore.findRankedSelectorsForTarget(
-                                appPackage = initialPkg,
+                                appPackage = activePkg,
                                 targetQuery = targetQuery,
-                                screenContext = initialScreenContext,
+                                screenContext = activeContext,
                                 isSearchIntent = AccessibilityUiMatcher.isSearchTargetQuery(targetQuery),
-                                includeStale = true,
-                            ).filter { !it.visualRefFileId.isNullOrBlank() }
+                                includeStale = false,
+                            )
                         }.getOrDefault(emptyList())
                     }
-                }.take(3)
+                } else {
+                    emptyList()
+                }
 
-                if (visualCandidates.isEmpty()) {
-                    return@resolve HierarchicalRecognitionOutcome(
+                val fusionResolution = PerceptionFusionEngine.resolveTargetParallel(
+                    targetQuery = targetQuery,
+                    frameVersion = frameVersion,
+                    foregroundPackage = activePkg,
+                    screenContext = activeContext,
+                    screenDigest = initialDigest,
+                    geometry = geometry,
+                    accessibilityProvider = {
+                        val t0 = System.nanoTime()
+                        if (accessibility == null) {
+                            SourceObservationBatch(
+                                source = PerceptionSource.ACCESSIBILITY,
+                                status = ObservationStatus.UNSUPPORTED,
+                                frameVersion = frameVersion,
+                                detail = "Accessibility service inactive.",
+                            )
+                        } else {
+                            val nodes = if (initialAccessibilityNodes.isNotEmpty()) {
+                                initialAccessibilityNodes
+                            } else {
+                                accessibility.collectVisibleElementSnapshots(geometry).second
+                            }
+                            PerceptionFusionMerger.fromAccessibilitySnapshots(
+                                snapshots = nodes,
+                                frameVersion = frameVersion,
+                                elapsedMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(0L),
+                            )
+                        }
+                    },
+                    uiMemoryProvider = {
+                        val t0 = System.nanoTime()
+                        if (memoryStore == null || activePkg.isBlank()) {
+                            SourceObservationBatch(
+                                source = PerceptionSource.UI_MEMORY,
+                                status = ObservationStatus.UNSUPPORTED,
+                                frameVersion = frameVersion,
+                                detail = "UI Memory unavailable.",
+                            )
+                        } else {
+                            PerceptionFusionMerger.validateLearnedSelectorsAgainstLiveScreen(
+                                selectors = rankedSelectors,
+                                liveAccessibilityNodes = initialAccessibilityNodes,
+                                foregroundPackage = activePkg,
+                                geometry = geometry,
+                                frameVersion = frameVersion,
+                                elapsedMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(0L),
+                            )
+                        }
+                    },
+                    openCvProvider = {
+                        val visualSelectors = rankedSelectors.filter { !it.visualRefFileId.isNullOrBlank() }
+                        if (sharedFrame == null || memoryStore == null || visualSelectors.isEmpty()) {
+                            SourceObservationBatch(
+                                source = PerceptionSource.OPENCV,
+                                status = if (sharedFrame == null) ObservationStatus.UNSUPPORTED else ObservationStatus.NOT_DETECTED,
+                                frameVersion = frameVersion,
+                                detail = if (sharedFrame == null) "No shared frame for OpenCV." else "No visual crops.",
+                            )
+                        } else {
+                            withContext(Dispatchers.Default) {
+                                OpenCvUiMatcher.matchSelectorsToObservations(
+                                    screenBitmap = sharedFrame.bitmap,
+                                    frameVersion = frameVersion,
+                                    selectors = visualSelectors,
+                                    referenceFileProvider = { refId -> memoryStore.getVisualReferenceFile(refId) },
+                                    foregroundPackage = activePkg,
+                                    geometry = geometry,
+                                )
+                            }
+                        }
+                    },
+                    ocrProvider = {
+                        if (skipOcrForRecovery || sharedFrame == null) {
+                            SourceObservationBatch(
+                                source = PerceptionSource.OCR,
+                                status = ObservationStatus.UNSUPPORTED,
+                                frameVersion = frameVersion,
+                                detail = "OCR skipped or no shared frame.",
+                            )
+                        } else {
+                            ScreenOcrRecognizer.extractScreenObservations(
+                                bitmap = sharedFrame.bitmap,
+                                frameVersion = frameVersion,
+                                geometry = geometry,
+                            )
+                        }
+                    },
+                )
+
+                collectedStaleIds = fusionResolution.unifiedState.staleSelectorIds
+                Log.i(
+                    RECOGNITION_TAG,
+                    "ParallelFusion v$frameVersion: resolved=${fusionResolution.resolved} | ${fusionResolution.unifiedState.diagnosticsSummary}",
+                )
+
+                val winner = fusionResolution.element
+                if (fusionResolution.resolved && winner != null && !fusionResolution.needsGeminiVisionFallback) {
+                    // Bind live AccessibilityNodeInfo for native click when Accessibility corroborated this target.
+                    if (accessibility != null && PerceptionSource.ACCESSIBILITY in winner.sources) {
+                        val refined = accessibility.resolvePreciseTargetPoint(
+                            pixelX = winner.pixelX,
+                            pixelY = winner.pixelY,
+                            targetLabel = winner.displayLabel ?: targetQuery,
+                            geometry = geometry,
+                            learnedSelectors = rankedSelectors,
+                            visualBoxBounds = winner.bounds.toAndroidRect(),
+                        )
+                        if (!refined.isAmbiguous && refined.matchedNode != null) {
+                            resolvedLiveNode = refined.matchedNode
+                        }
+                    }
+
+                    val resolvedLevel = when {
+                        winner.sources.size >= 2 -> RecognitionLevel.LEVEL_FUSED_PARALLEL
+                        winner.primarySource == PerceptionSource.ACCESSIBILITY -> RecognitionLevel.LEVEL_1_ACCESSIBILITY
+                        winner.primarySource == PerceptionSource.UI_MEMORY -> RecognitionLevel.LEVEL_2_UI_MEMORY
+                        winner.primarySource == PerceptionSource.OPENCV -> RecognitionLevel.LEVEL_3_LOCAL_OPENCV
+                        winner.primarySource == PerceptionSource.OCR -> RecognitionLevel.LEVEL_3_5_SCREEN_OCR
+                        else -> RecognitionLevel.LEVEL_FUSED_PARALLEL
+                    }
+
+                    val fusedOutcome = HierarchicalRecognitionOutcome(
+                        verified = true,
+                        resolvedLevel = resolvedLevel,
+                        pixelX = winner.pixelX,
+                        pixelY = winner.pixelY,
+                        bounds = winner.bounds,
+                        matchedLabel = winner.displayLabel ?: targetQuery,
+                        viewIdResourceName = winner.resourceId,
+                        className = winner.className,
+                        hintText = winner.hintText,
+                        isSearchControl = AccessibilityUiMatcher.isSearchTargetQuery(winner.displayLabel ?: targetQuery),
+                        canPerformNativeClick = winner.canNativeClick,
+                        matchedSelectorId = winner.matchedSelectorId,
+                        staleSelectorIds = collectedStaleIds,
+                        confidence = winner.reliabilityScore,
+                        reason = fusionResolution.reason,
+                        semanticRole = winner.semanticRole,
+                    )
+                    recognitionCache.put(activePkg, initialDigest, targetQuery, fusedOutcome)
+                    return@run fusedOutcome
+                }
+
+                // If ambiguous AND screen sharing is unavailable for Gemini 3.1 Pro disambiguation, stop safely.
+                if (fusionResolution.isAmbiguous && sharedFrame == null) {
+                    return@run HierarchicalRecognitionOutcome(
                         verified = false,
                         resolvedLevel = RecognitionLevel.NONE,
-                        reason = "No learned visual reference crops available for \"$targetQuery\" in $initialPkg.",
+                        isAmbiguous = true,
+                        staleSelectorIds = collectedStaleIds,
+                        reason = fusionResolution.reason,
                     )
                 }
 
-                val obs = ensureFreshObservation()
-                val frame = obs.frame ?: return@resolve HierarchicalRecognitionOutcome(
+                localFailureContext = fusionResolution.reason
+            }
+
+            // Gemini 3.1 Pro Visual Fallback — invoked ONLY when parallel local Perception Fusion
+            // could not confidently resolve the target, detected a conflict, or required full-screen reasoning.
+            val obs = ensureFreshObservation()
+            if (obs.frame == null) {
+                return@run HierarchicalRecognitionOutcome(
                     verified = false,
                     resolvedLevel = RecognitionLevel.NONE,
-                    reason = "Screen frame unavailable for local OpenCV recognition.",
+                    staleSelectorIds = collectedStaleIds,
+                    reason = "No live screen frame available for Gemini 3.1 Pro fallback. Enable Screen Sharing first.",
                 )
-
-                val failedVisualIds = ArrayList<String>()
-                var lastReason = "No local OpenCV candidate met verification threshold."
-                for (sel in visualCandidates) {
-                    val refFile = memoryStore.getVisualReferenceFile(sel.visualRefFileId)
-                    if (refFile == null) {
-                        failedVisualIds.add(sel.id)
-                        continue
-                    }
-                    val match = withContext(Dispatchers.Default) {
-                        OpenCvUiMatcher.matchLearnedVisualTarget(
-                            screenBitmap = frame.bitmap,
-                            referenceFile = refFile,
-                            selector = sel,
-                            foregroundPackage = obs.foregroundPackage.ifBlank { initialPkg },
-                            geometry = geometry,
-                        )
-                    }
-                    if (match.isAmbiguous) {
-                        return@resolve HierarchicalRecognitionOutcome(
-                            verified = false,
-                            resolvedLevel = RecognitionLevel.NONE,
-                            isAmbiguous = true,
-                            matchedSelectorId = sel.id,
-                            confidence = match.confidence,
-                            reason = match.reason,
-                        )
-                    }
-                    if (match.verified && match.bounds != null) {
-                        val verifiedOutcome = HierarchicalRecognitionOutcome(
-                            verified = true,
-                            resolvedLevel = RecognitionLevel.LEVEL_3_LOCAL_OPENCV,
-                            pixelX = match.centerX,
-                            pixelY = match.centerY,
-                            bounds = match.bounds,
-                            matchedLabel = sel.label ?: sel.targetQuery,
-                            viewIdResourceName = sel.viewIdResourceName,
-                            className = sel.className,
-                            hintText = sel.hintText,
-                            isSearchControl = sel.isSearchControl,
-                            matchedSelectorId = sel.id,
-                            confidence = match.confidence,
-                            reason = match.reason,
-                        )
-                        recognitionCache.put(initialPkg, initialDigest, targetQuery, verifiedOutcome)
-                        return@resolve verifiedOutcome
-                    }
-                    failedVisualIds.add(sel.id)
-                    lastReason = match.reason
+            }
+            val learnedHints = if (obs.foregroundPackage != "unknown" && memoryStore != null) {
+                withContext(Dispatchers.IO) {
+                    runCatching { memoryStore.getLearnedSelectorsForApp(obs.foregroundPackage, limit = 8) }
+                        .getOrDefault(emptyList())
+                }.joinToString("\n") { sel ->
+                    "• ${sel.targetQuery} (hint ~${String.format(Locale.US, "%.2f,%.2f", sel.normCenterX, sel.normCenterY)})"
                 }
+            } else {
+                ""
+            }
+            val fullContext = listOf(priorRecoveryContext, localFailureContext)
+                .filter { it.isNotBlank() }
+                .joinToString("; ")
 
+            val (understanding, visualAction) = kavyaVisionEngine.analyzeFreshScreenForGoal(
+                observation = obs,
+                userGoal = cleanGoal,
+                learnedHintsSummary = learnedHints,
+                localFailureContext = fullContext,
+            )
+
+            if (visualAction == null || !understanding.targetFound) {
                 HierarchicalRecognitionOutcome(
                     verified = false,
                     resolvedLevel = RecognitionLevel.NONE,
-                    staleSelectorIds = failedVisualIds,
-                    reason = lastReason,
+                    staleSelectorIds = collectedStaleIds,
+                    reason = "Target not confidently visible on current screen (${understanding.description}).",
+                    geminiDescription = understanding.description,
                 )
-            },
-            tryLevelScreenOcr = {
-                if (skipOcrForRecovery || targetQuery == null) {
-                    return@resolve null
-                }
-                val obs = ensureFreshObservation()
-                val frame = obs.frame ?: return@resolve HierarchicalRecognitionOutcome(
-                    verified = false,
-                    resolvedLevel = RecognitionLevel.NONE,
-                    reason = "Screen frame unavailable for on-device OCR reading.",
+            } else {
+                HierarchicalRecognitionOutcome(
+                    verified = true,
+                    resolvedLevel = RecognitionLevel.LEVEL_4_GEMINI_FALLBACK,
+                    staleSelectorIds = collectedStaleIds,
+                    confidence = visualAction.confidence,
+                    reason = understanding.description,
+                    geminiAction = visualAction,
+                    geminiDescription = understanding.description,
                 )
-                val ocr = ScreenOcrRecognizer.findTargetOnScreen(
-                    bitmap = frame.bitmap,
-                    targetQuery = targetQuery,
-                    geometry = geometry,
-                )
-                if (ocr.verified && ocr.bounds != null) {
-                    HierarchicalRecognitionOutcome(
-                        verified = true,
-                        resolvedLevel = RecognitionLevel.LEVEL_3_5_SCREEN_OCR,
-                        pixelX = ocr.pixelX,
-                        pixelY = ocr.pixelY,
-                        bounds = ocr.bounds,
-                        matchedLabel = ocr.matchedText ?: targetQuery,
-                        confidence = ocr.confidence,
-                        reason = ocr.reason,
-                    )
-                } else {
-                    HierarchicalRecognitionOutcome(
-                        verified = false,
-                        resolvedLevel = RecognitionLevel.NONE,
-                        confidence = ocr.confidence,
-                        reason = ocr.reason,
-                    )
-                }
-            },
-            tryLevel4GeminiFallback = { localFailureContext ->
-                val obs = ensureFreshObservation()
-                if (obs.frame == null) {
-                    return@resolve HierarchicalRecognitionOutcome(
-                        verified = false,
-                        resolvedLevel = RecognitionLevel.NONE,
-                        reason = "No live screen frame available for visual interaction. Enable Screen Sharing first.",
-                    )
-                }
-                val learnedHints = if (obs.foregroundPackage != "unknown" && memoryStore != null) {
-                    withContext(Dispatchers.IO) {
-                        runCatching { memoryStore.getLearnedSelectorsForApp(obs.foregroundPackage, limit = 8) }
-                            .getOrDefault(emptyList())
-                    }.joinToString("\n") { sel ->
-                        "• ${sel.targetQuery} (hint ~${String.format(Locale.US, "%.2f,%.2f", sel.normCenterX, sel.normCenterY)})"
-                    }
-                } else {
-                    ""
-                }
-                val fullContext = listOf(priorRecoveryContext, localFailureContext)
-                    .filter { it.isNotBlank() }
-                    .joinToString("; ")
+            }
+        }
 
-                val (understanding, visualAction) = kavyaVisionEngine.analyzeFreshScreenForGoal(
-                    observation = obs,
-                    userGoal = cleanGoal,
-                    learnedHintsSummary = learnedHints,
-                    localFailureContext = fullContext,
-                    forceCheapOnly = cheapRequested || KavyaVisionInteractionEngine.preferCheapModelsOnly,
-                )
-
-                if (visualAction == null || !understanding.targetFound) {
-                    HierarchicalRecognitionOutcome(
-                        verified = false,
-                        resolvedLevel = RecognitionLevel.NONE,
-                        reason = "Target not confidently visible on current screen (${understanding.description}).",
-                        geminiDescription = understanding.description,
-                    )
-                } else {
-                    HierarchicalRecognitionOutcome(
-                        verified = true,
-                        resolvedLevel = RecognitionLevel.LEVEL_4_GEMINI_FALLBACK,
-                        confidence = visualAction.confidence,
-                        reason = understanding.description,
-                        geminiAction = visualAction,
-                        geminiDescription = understanding.description,
-                    )
-                }
-            },
-        )
-
-        Log.i(RECOGNITION_TAG, outcome.diagnostics.formatSummary(outcome.resolvedLevel))
+        Log.i(RECOGNITION_TAG, "Recognition resolved=${outcome.resolvedLevel} conf=${outcome.confidence} (${outcome.reason})")
 
         // Record failure / mark stale on selectors that failed live revalidation (never deleting active winner).
         if (outcome.staleSelectorIds.isNotEmpty() && memoryStore != null) {
@@ -2769,6 +2727,7 @@ class DeviceCommandExecutor(
                                 modifiedAfterMs = waitStartedAtMs,
                             ),
                             waitingIntervalMsProvider = waitingIntervalMsProvider,
+                            eventFlow = buildWaitingSignalEventFlow(),
                             onHandleTransientDialog = { waitSpec, snap ->
                                 if (waitSpec.operationKind == WaitOperationKind.APP_INSTALLATION) {
                                     handleInstallerDialogIfVisible(snap, knownApps, geometry)
@@ -2943,6 +2902,7 @@ class DeviceCommandExecutor(
                                 modifiedAfterMs = System.currentTimeMillis() - 60_000L,
                             ),
                             waitingIntervalMsProvider = waitingIntervalMsProvider,
+                            eventFlow = buildWaitingSignalEventFlow(),
                             onHandleTransientDialog = { _, snap ->
                                 handleInstallerDialogIfVisible(snap, knownApps, geometry)
                             },
@@ -3032,6 +2992,32 @@ class DeviceCommandExecutor(
             confirmationHandler = confirmationHandler,
             onCheckpoint = onCheckpoint,
         )
+    }
+
+    private fun buildWaitingSignalEventFlow(): Flow<WaitingSignalEvent> {
+        val accessibilityFlow = LavaAccessibilityService.observeScreenEvents().map { ev ->
+            val kind = when (ev.eventType) {
+                android.view.accessibility.AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> WaitingSignalKind.ACCESSIBILITY_WINDOW
+                android.view.accessibility.AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED -> WaitingSignalKind.NOTIFICATION
+                else -> WaitingSignalKind.ACCESSIBILITY_CONTENT
+            }
+            WaitingSignalEvent(
+                kind = kind,
+                packageName = ev.packageName,
+                detail = ev.className ?: "a11y_${ev.eventType}",
+                timestampMs = ev.timestampMs,
+            )
+        }
+        val notificationFlow = LavaNotificationListenerService.notificationsFlow.drop(1).map { items ->
+            val top = items.firstOrNull()
+            WaitingSignalEvent(
+                kind = WaitingSignalKind.NOTIFICATION,
+                packageName = top?.packageName,
+                detail = top?.title.orEmpty(),
+                timestampMs = top?.postedAtMs ?: System.currentTimeMillis(),
+            )
+        }
+        return merge(accessibilityFlow, notificationFlow)
     }
 
     private fun buildWaitingEnvironmentProbe(

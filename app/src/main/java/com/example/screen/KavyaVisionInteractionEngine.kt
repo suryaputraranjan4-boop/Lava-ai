@@ -8,7 +8,9 @@ import com.example.control.ScreenUiSnapshot
 import com.example.execution.SemanticUiRole
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -579,6 +581,7 @@ class PerceptualScreenChangeTracker {
  * 4. Cheap Fast Gemini Visual Fallback (only after local levels fail or have low confidence)
  */
 enum class RecognitionLevel {
+    LEVEL_FUSED_PARALLEL,
     LEVEL_1_ACCESSIBILITY,
     LEVEL_2_UI_MEMORY,
     LEVEL_3_LOCAL_OPENCV,
@@ -949,36 +952,17 @@ class KavyaVisionInteractionEngine(
 
     companion object {
         /**
-         * Active, non-retired, low-cost, high-throughput GA Gemini models ordered from
-         * cheapest / least congested to higher capability across independent capacity pools
-         * so a busy line (HTTP 429/503) on one model immediately fails over to another healthy model.
+         * Screen Vision fallback uses Gemini 3.1 Pro ONLY — invoked strictly as fallback
+         * when local Parallel Perception Fusion (Accessibility + UI Memory + OpenCV + OCR)
+         * cannot resolve a screen target confidently or detects an unresolved conflict.
          */
-        val CHEAP_FAST_VISION_MODELS = listOf(
-            "gemini-3.5-flash-lite",
-            "gemini-4-hydrogen",
-        )
+        const val SCREEN_VISION_MODEL = "gemini-3.1-pro-preview"
 
-        val VISION_FALLBACK_MODELS = listOf(
-            "gemini-3.5-flash-lite",
-            "gemini-4-hydrogen",
-            "gemini-3.8-flash",
-        )
-
-        private val BUDGET_ZERO_MODELS = setOf(
-            "gemini-3.5-flash-lite",
-        )
-
-        private val MINIMAL_THINKING_LEVEL_MODELS = setOf(
-            "gemini-4-hydrogen",
-            "gemini-3.8-flash",
-        )
+        val VISION_FALLBACK_MODELS = listOf(SCREEN_VISION_MODEL)
 
         private const val BUSY_503_COOLDOWN_MS = 45_000L
         private const val BUSY_429_COOLDOWN_MS = 60_000L
         private const val TIMEOUT_COOLDOWN_MS = 25_000L
-
-        @Volatile
-        var preferCheapModelsOnly: Boolean = false
 
         private val busyModelUntilMs = ConcurrentHashMap<String, Long>()
 
@@ -990,10 +974,10 @@ class KavyaVisionInteractionEngine(
             busyModelUntilMs.clear()
         }
 
-        /**
-         * Places healthy (non-busy) models first so requests never wait behind a busy 429/503 model.
-         * If all models are currently in cooldown, tries the one expiring soonest.
-         */
+        fun isModelInCooldown(modelId: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+            return (busyModelUntilMs[modelId] ?: 0L) > nowMs
+        }
+
         fun orderModelsAvoidingBusy(
             models: List<String>,
             nowMs: Long = System.currentTimeMillis(),
@@ -1058,18 +1042,16 @@ class KavyaVisionInteractionEngine(
     }
 
     /**
-     * Runs Kavya's screenshot-based Gemini Vision analysis to determine the next structured
+     * Runs Gemini 3.1 Pro screenshot-based visual fallback to determine the next structured
      * action in normalized 0.0..1.0 coordinates for [userGoal].
-     * Always tries the cheapest, non-retired, non-busy GA model (`gemini-3.5-flash-lite` ->
-     * `gemini-4-hydrogen` -> `gemini-3.8-flash`) with automatic busy-line cooldown failover on
-     * HTTP 429/503/timeout so requests never get stuck behind an overloaded endpoint.
+     * Invoked ONLY when parallel local Perception Fusion (Accessibility + UI Memory + OpenCV + OCR)
+     * cannot confidently resolve the target or reports an unresolved conflict/ambiguity.
      */
     suspend fun analyzeFreshScreenForGoal(
         observation: KavyaObservedScreen,
         userGoal: String,
         learnedHintsSummary: String = "",
         localFailureContext: String = "",
-        forceCheapOnly: Boolean = preferCheapModelsOnly,
     ): Pair<KavyaScreenUnderstanding, KavyaVisualAction?> = withContext(Dispatchers.IO) {
         val apiKey = apiKeyProvider()?.trim().orEmpty()
         if (apiKey.isEmpty()) {
@@ -1099,26 +1081,15 @@ class KavyaVisionInteractionEngine(
             localFailureContext = localFailureContext,
         )
 
-        val baseModels = if (forceCheapOnly) CHEAP_FAST_VISION_MODELS else VISION_FALLBACK_MODELS
-        val candidateModels = orderModelsAvoidingBusy(baseModels)
+        val candidateModels = orderModelsAvoidingBusy(VISION_FALLBACK_MODELS)
         val mediaType = "application/json; charset=utf-8".toMediaType()
         var bestResult: Pair<KavyaScreenUnderstanding, KavyaVisualAction?>? = null
 
-        fun buildPayload(model: String, includeThinking: Boolean): String {
+        fun buildPayload(): String {
             val generationConfig = JSONObject()
                 .put("temperature", 0.1)
                 .put("maxOutputTokens", 384)
                 .put("responseMimeType", "application/json")
-            if (includeThinking) {
-                when (model) {
-                    in BUDGET_ZERO_MODELS -> {
-                        generationConfig.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
-                    }
-                    in MINIMAL_THINKING_LEVEL_MODELS -> {
-                        generationConfig.put("thinkingConfig", JSONObject().put("thinkingLevel", "minimal"))
-                    }
-                }
-            }
             return JSONObject().apply {
                 put(
                     "contents",
@@ -1148,42 +1119,32 @@ class KavyaVisionInteractionEngine(
         for (model in candidateModels) {
             try {
                 var parsedCandidate: Pair<KavyaScreenUnderstanding, KavyaVisualAction?>? = null
-                var retryWithoutThinking = false
+                val request = Request.Builder()
+                    .url("$GEMINI_REST_BASE/$model:generateContent?key=$apiKey")
+                    .post(buildPayload().toRequestBody(mediaType))
+                    .build()
 
-                for (attempt in 0..1) {
-                    val includeThinking = attempt == 0
-                    val request = Request.Builder()
-                        .url("$GEMINI_REST_BASE/$model:generateContent?key=$apiKey")
-                        .post(buildPayload(model, includeThinking).toRequestBody(mediaType))
-                        .build()
-
-                    httpClient.newCall(request).execute().use { response ->
-                        when {
-                            response.isSuccessful -> {
-                                val body = response.body?.string().orEmpty()
-                                val text = extractCandidateText(body)?.trim()
-                                if (!text.isNullOrBlank()) {
-                                    parsedCandidate = KavyaVisionParser.parseStructuredActionResponse(text, userGoal)
-                                }
-                            }
-                            response.code == 429 -> {
-                                markModelBusy(model, BUSY_429_COOLDOWN_MS)
-                                Log.w(VISION_TAG, "Model $model busy (HTTP 429); switching immediately to next healthy cheap model.")
-                            }
-                            response.code in listOf(500, 502, 503, 504) -> {
-                                markModelBusy(model, BUSY_503_COOLDOWN_MS)
-                                Log.w(VISION_TAG, "Model $model overloaded (HTTP ${response.code}); switching immediately to next healthy cheap model.")
-                            }
-                            response.code == 400 && includeThinking -> {
-                                retryWithoutThinking = true
-                            }
-                            else -> {
-                                Log.w(VISION_TAG, "Gemini vision call failed on $model: HTTP ${response.code}")
+                httpClient.newCall(request).execute().use { response ->
+                    when {
+                        response.isSuccessful -> {
+                            val body = response.body?.string().orEmpty()
+                            val text = extractCandidateText(body)?.trim()
+                            if (!text.isNullOrBlank()) {
+                                parsedCandidate = KavyaVisionParser.parseStructuredActionResponse(text, userGoal)
                             }
                         }
+                        response.code == 429 -> {
+                            markModelBusy(model, BUSY_429_COOLDOWN_MS)
+                            Log.w(VISION_TAG, "Gemini 3.1 Pro vision busy (HTTP 429).")
+                        }
+                        response.code in listOf(500, 502, 503, 504) -> {
+                            markModelBusy(model, BUSY_503_COOLDOWN_MS)
+                            Log.w(VISION_TAG, "Gemini 3.1 Pro vision overloaded (HTTP ${response.code}).")
+                        }
+                        else -> {
+                            Log.w(VISION_TAG, "Gemini 3.1 Pro vision call failed: HTTP ${response.code}")
+                        }
                     }
-                    if (!retryWithoutThinking || parsedCandidate != null) break
-                    retryWithoutThinking = false
                 }
 
                 val result = parsedCandidate
@@ -1263,28 +1224,39 @@ class KavyaVisionInteractionEngine(
     }
 
     /**
-     * Event-driven screen-change waiter migrated from Kavya's ScreenObserver.
-     * Polls rapidly (70ms) so UI transitions are detected with minimal latency.
+     * Event-first screen-change waiter: suspends on active-gated Accessibility window/content
+     * events and checks the lightweight Accessibility snapshot immediately upon each event,
+     * falling back to a brief bounded check only if no Accessibility event arrives.
      */
     suspend fun waitUntilScreenChanges(
         previousSnapshot: ScreenUiSnapshot?,
         accessibility: LavaAccessibilityService?,
         geometry: DisplayGeometry,
         timeoutMs: Long = 1200L,
-        pollIntervalMs: Long = 70L,
+        pollIntervalMs: Long = 180L,
     ): Boolean {
         if (previousSnapshot == null || accessibility == null) return false
         val deadline = System.currentTimeMillis() + timeoutMs
+
+        fun hasChangedNow(): Boolean {
+            val current = accessibility.captureScreenStateSnapshot(geometry) ?: return false
+            return current.activePackage != previousSnapshot.activePackage ||
+                current.digest != previousSnapshot.digest
+        }
+
+        if (hasChangedNow()) return true
+
         while (System.currentTimeMillis() < deadline) {
-            val current = accessibility.captureScreenStateSnapshot(geometry)
-            if (current != null &&
-                (current.activePackage != previousSnapshot.activePackage ||
-                    current.digest != previousSnapshot.digest)
-            ) {
-                delay(50L)
+            val remaining = (deadline - System.currentTimeMillis()).coerceAtLeast(1L)
+            val waitSlice = remaining.coerceAtMost(pollIntervalMs)
+            // Suspend until next Accessibility event or bounded fallback timeout (no tight busy loop).
+            withTimeoutOrNull(waitSlice) {
+                LavaAccessibilityService.observeScreenEvents().firstOrNull()
+            }
+            if (hasChangedNow()) {
+                delay(40L)
                 return true
             }
-            delay(pollIntervalMs)
         }
         return false
     }

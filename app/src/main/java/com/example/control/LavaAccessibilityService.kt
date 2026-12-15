@@ -23,15 +23,33 @@ import com.example.screen.PixelBounds
 import com.example.screen.PrecisionCoordinateMapper
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.onCompletion
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.min
 
 private const val TAG = "LavaAccessibilitySvc"
+
+/**
+ * Lightweight, active-gated Accessibility screen change event emitted ONLY while
+ * an execution or waiting observer is actively listening (zero background scraping when idle).
+ */
+data class AccessibilityScreenEvent(
+    val eventType: Int,
+    val packageName: String?,
+    val className: String?,
+    val text: String?,
+    val timestampMs: Long = System.currentTimeMillis(),
+)
 
 data class RefinedTouchTarget(
     val pixelX: Int,
@@ -1019,7 +1037,28 @@ class LavaAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // On-demand inspection during active commands; zero continuous background scraping.
+        // Zero background work when idle: emit lightweight metadata ONLY while an execution
+        // verification or event-driven waiting observer is actively subscribed.
+        if (event == null || activeEventObservers.get() <= 0) return
+        val type = event.eventType
+        val isRelevant = type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+            type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
+            type == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED ||
+            type == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED ||
+            type == AccessibilityEvent.TYPE_VIEW_CLICKED ||
+            type == AccessibilityEvent.TYPE_VIEW_SCROLLED
+        if (!isRelevant) return
+        val textPreview = event.text?.firstOrNull()?.toString()?.trim()?.take(80)
+            ?: event.contentDescription?.toString()?.trim()?.take(80)
+        _screenEvents.tryEmit(
+            AccessibilityScreenEvent(
+                eventType = type,
+                packageName = event.packageName?.toString(),
+                className = event.className?.toString(),
+                text = textPreview,
+                timestampMs = System.currentTimeMillis(),
+            )
+        )
     }
 
     override fun onInterrupt() {
@@ -1032,6 +1071,25 @@ class LavaAccessibilityService : AccessibilityService() {
         }
         Log.i(TAG, "LavaAccessibilityService disconnected.")
         super.onDestroy()
+    }
+
+    /**
+     * Collects both the compact [ScreenUiSnapshot] and structured visible [UiElementSnapshot]s
+     * for parallel [com.example.screen.PerceptionFusionEngine] fusion.
+     */
+    fun collectVisibleElementSnapshots(
+        geometry: DisplayGeometry = PrecisionCoordinateMapper.currentDisplayGeometry(this),
+    ): Pair<ScreenUiSnapshot?, List<UiElementSnapshot>> {
+        val snap = captureScreenStateSnapshot(geometry)
+        val roots = collectActiveRoots()
+        if (roots.isEmpty()) return snap to emptyList()
+        val screenRect = Rect(0, 0, geometry.widthPx, geometry.heightPx)
+        val liveNodes = ArrayList<AccessibilityNodeInfo>(64)
+        val snapshots = ArrayList<UiElementSnapshot>(64)
+        for (root in roots) {
+            collectInteractiveNodes(root, screenRect, liveNodes, snapshots, depth = 0)
+        }
+        return snap to snapshots
     }
 
     fun captureScreenStateSnapshot(
@@ -2399,6 +2457,23 @@ class LavaAccessibilityService : AccessibilityService() {
         @Volatile
         var activeService: LavaAccessibilityService? = null
             private set
+
+        private val activeEventObservers = AtomicInteger(0)
+
+        private val _screenEvents = MutableSharedFlow<AccessibilityScreenEvent>(
+            replay = 0,
+            extraBufferCapacity = 24,
+            onBufferOverflow = BufferOverflow.DROP_OLDEST,
+        )
+
+        /**
+         * Subscribes to lightweight Accessibility window/content/notification events.
+         * Automatically enables event emission while at least one collector is active
+         * and disables it immediately when all collectors cancel (zero idle overhead).
+         */
+        fun observeScreenEvents(): Flow<AccessibilityScreenEvent> = _screenEvents
+            .onStart { activeEventObservers.incrementAndGet() }
+            .onCompletion { activeEventObservers.decrementAndGet().coerceAtLeast(0) }
 
         fun isEnabled(context: Context): Boolean {
             if (activeService != null) return true

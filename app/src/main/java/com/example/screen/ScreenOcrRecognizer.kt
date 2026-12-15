@@ -354,6 +354,117 @@ object ScreenOcrRecognizer {
         )
     }
 
+    /**
+     * Runs ML Kit OCR once on the shared MediaProjection [bitmap] and publishes all readable
+     * screen text bounding boxes mapped into display coordinates as a [SourceObservationBatch]
+     * aligned to [frameVersion] for parallel [PerceptionFusionEngine] fusion.
+     */
+    suspend fun extractScreenObservations(
+        bitmap: Bitmap,
+        frameVersion: Long,
+        geometry: DisplayGeometry,
+    ): SourceObservationBatch = withContext(Dispatchers.Default) {
+        val startNs = System.nanoTime()
+        if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) {
+            return@withContext SourceObservationBatch(
+                source = PerceptionSource.OCR,
+                status = ObservationStatus.DETECTION_FAILED,
+                frameVersion = frameVersion,
+                elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L),
+                detail = "Shared bitmap unavailable for OCR.",
+            )
+        }
+        val recognized: Text = withTimeoutOrNull(OCR_TIMEOUT_MS) {
+            recognizeBitmap(bitmap)
+        } ?: return@withContext SourceObservationBatch(
+            source = PerceptionSource.OCR,
+            status = ObservationStatus.DETECTION_FAILED,
+            frameVersion = frameVersion,
+            elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L),
+            detail = "On-device OCR timed out.",
+        )
+
+        val observations = ArrayList<PerceivedElementObservation>(48)
+        val maxX = (geometry.widthPx - 1).coerceAtLeast(0)
+        val maxY = (geometry.heightPx - 1).coerceAtLeast(0)
+        val nowMs = System.currentTimeMillis()
+
+        fun mapBox(box: Rect): PixelBounds? {
+            if (box.width() < 4 || box.height() < 4) return null
+            if (box.width() > bitmap.width * 0.90f && box.height() > bitmap.height * 0.25f) return null
+            val tl = PrecisionCoordinateMapper.mapScreenshotPoint(
+                screenshotX = box.left.toFloat(),
+                screenshotY = box.top.toFloat(),
+                screenshotWidth = bitmap.width,
+                screenshotHeight = bitmap.height,
+                geometry = geometry,
+            ) ?: return null
+            val br = PrecisionCoordinateMapper.mapScreenshotPoint(
+                screenshotX = box.right.toFloat(),
+                screenshotY = box.bottom.toFloat(),
+                screenshotWidth = bitmap.width,
+                screenshotHeight = bitmap.height,
+                geometry = geometry,
+            ) ?: return null
+            val left = min(tl.pixelX, br.pixelX).coerceIn(0, maxX)
+            val top = min(tl.pixelY, br.pixelY).coerceIn(0, maxY)
+            val right = max(tl.pixelX, br.pixelX).coerceIn(left, maxX)
+            val bottom = max(tl.pixelY, br.pixelY).coerceIn(top, maxY)
+            if (right <= left || bottom <= top) return null
+            return PixelBounds(left, top, right, bottom)
+        }
+
+        for (block in recognized.textBlocks) {
+            for (line in block.lines) {
+                val lineText = line.text.trim()
+                val lineBox = line.boundingBox?.let { mapBox(it) }
+                if (lineText.isNotEmpty() && lineBox != null) {
+                    observations.add(
+                        PerceivedElementObservation(
+                            source = PerceptionSource.OCR,
+                            frameVersion = frameVersion,
+                            capturedAtMs = nowMs,
+                            bounds = lineBox,
+                            text = lineText,
+                            confidence = 0.86f,
+                            evidence = "ocr_line",
+                        )
+                    )
+                }
+                if (line.elements.size > 1) {
+                    for (elem in line.elements) {
+                        val wordText = elem.text.trim()
+                        val wordBox = elem.boundingBox?.let { mapBox(it) }
+                        if (wordText.length >= 2 && wordBox != null) {
+                            observations.add(
+                                PerceivedElementObservation(
+                                    source = PerceptionSource.OCR,
+                                    frameVersion = frameVersion,
+                                    capturedAtMs = nowMs,
+                                    bounds = wordBox,
+                                    text = wordText,
+                                    confidence = 0.84f,
+                                    evidence = "ocr_word",
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        val elapsed = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
+        SourceObservationBatch(
+            source = PerceptionSource.OCR,
+            status = if (observations.isNotEmpty()) ObservationStatus.VERIFIED else ObservationStatus.NOT_DETECTED,
+            frameVersion = frameVersion,
+            capturedAtMs = nowMs,
+            elements = observations,
+            elapsedMs = elapsed,
+            detail = "OCR extracted ${observations.size} text regions in ${elapsed}ms.",
+        )
+    }
+
     private suspend fun recognizeBitmap(bitmap: Bitmap): Text? {
         return suspendCancellableCoroutine { cont ->
             try {

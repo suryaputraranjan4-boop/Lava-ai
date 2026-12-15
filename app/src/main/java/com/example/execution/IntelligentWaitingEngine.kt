@@ -3,7 +3,26 @@ package com.example.execution
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
+
+enum class WaitingSignalKind {
+    ACCESSIBILITY_WINDOW,
+    ACCESSIBILITY_CONTENT,
+    NOTIFICATION,
+    DOWNLOAD_FILE,
+    PACKAGE_CHANGED,
+    POLL_FALLBACK,
+}
+
+data class WaitingSignalEvent(
+    val kind: WaitingSignalKind,
+    val packageName: String? = null,
+    val detail: String = "",
+    val timestampMs: Long = System.currentTimeMillis(),
+)
 
 enum class WaitOperationKind {
     AI_IMAGE_GENERATION,
@@ -111,6 +130,8 @@ data class WaitMonitorResult(
     val observedIntervalsMs: List<Long> = emptyList(),
     val elapsedMs: Long = 0L,
     val stalledOrTimedOut: Boolean = false,
+    val eventWakeupCount: Int = 0,
+    val fallbackPollCount: Int = 0,
 )
 
 fun interface WaitingEnvironmentProbe {
@@ -472,18 +493,21 @@ object WaitingCompletionClassifier {
 }
 
 /**
- * Dynamic, non-hardcoded Operation & Condition Waiting Monitor.
+ * Event-First, Non-Hardcoded Operation & Condition Waiting Monitor.
  *
- * Strictly re-reads [waitingIntervalMsProvider] on EVERY inspection tick so:
- * - Default Waiting Operation Interval (5s) works independently of Normal Execution Interval (e.g. 1s/2s).
- * - User changes to Waiting Operation Interval take effect immediately without restarting the workflow.
- * - Exits waiting mode the moment completion + verification succeed, returning immediately to normal execution.
+ * - Primary path (when [eventFlow] is provided): suspends on real Accessibility / Notification /
+ *   Package / File events (`withTimeoutOrNull(intervalMs) { eventFlow.first() }`) so completion is
+ *   detected immediately without busy loops or unnecessary polling.
+ * - Fallback path: when no event arrives within the user's dynamically configured Waiting Operation
+ *   Interval (`waitingIntervalMsProvider`), runs a lightweight fallback probe.
+ * - Re-reads [waitingIntervalMsProvider] on every cycle so runtime changes take effect immediately.
  */
 class IntelligentWaitingMonitor(
     private val probe: WaitingEnvironmentProbe,
     private val waitingIntervalMsProvider: () -> Long,
     private val nowProvider: () -> Long = { System.currentTimeMillis() },
     private val delayFn: suspend (Long) -> Unit = { delay(it) },
+    private val eventFlow: Flow<WaitingSignalEvent>? = null,
     private val onProgressUpdate: ((String, Int?) -> Unit)? = null,
     private val onHandleTransientDialog: (suspend (WaitConditionSpec, WaitingProbeSnapshot) -> Unit)? = null,
 ) {
@@ -493,6 +517,8 @@ class IntelligentWaitingMonitor(
         var lastFingerprint = ""
         var previousSnapshot: WaitingProbeSnapshot? = null
         var pollCount = 0
+        var eventWakeupCount = 0
+        var fallbackPollCount = 0
         val observedIntervals = mutableListOf<Long>()
 
         while (true) {
@@ -520,6 +546,8 @@ class IntelligentWaitingMonitor(
                         pollCount = pollCount,
                         observedIntervalsMs = observedIntervals.toList(),
                         elapsedMs = (nowProvider() - startMs).coerceAtLeast(0L),
+                        eventWakeupCount = eventWakeupCount,
+                        fallbackPollCount = fallbackPollCount,
                     )
                 }
 
@@ -530,6 +558,8 @@ class IntelligentWaitingMonitor(
                         pollCount = pollCount,
                         observedIntervalsMs = observedIntervals.toList(),
                         elapsedMs = (nowProvider() - startMs).coerceAtLeast(0L),
+                        eventWakeupCount = eventWakeupCount,
+                        fallbackPollCount = fallbackPollCount,
                     )
                 }
 
@@ -550,6 +580,8 @@ class IntelligentWaitingMonitor(
                     observedIntervalsMs = observedIntervals.toList(),
                     elapsedMs = elapsed,
                     stalledOrTimedOut = true,
+                    eventWakeupCount = eventWakeupCount,
+                    fallbackPollCount = fallbackPollCount,
                 )
             }
             if (spec.stallTimeoutMs > 0L && (now - lastChangeMs) >= spec.stallTimeoutMs) {
@@ -560,13 +592,29 @@ class IntelligentWaitingMonitor(
                     observedIntervalsMs = observedIntervals.toList(),
                     elapsedMs = elapsed,
                     stalledOrTimedOut = true,
+                    eventWakeupCount = eventWakeupCount,
+                    fallbackPollCount = fallbackPollCount,
                 )
             }
 
             // Dynamically read the user's configured Waiting Operation Interval (NEVER hardcoded!).
             val intervalMs = waitingIntervalMsProvider().coerceIn(500L, 60_000L)
             observedIntervals.add(intervalMs)
-            delayFn(intervalMs)
+
+            if (eventFlow != null) {
+                val signal = withTimeoutOrNull(intervalMs) {
+                    eventFlow.first()
+                }
+                if (signal != null) {
+                    eventWakeupCount++
+                    // Event-driven wakeup: immediately re-evaluate state without waiting full poll interval!
+                } else {
+                    fallbackPollCount++
+                }
+            } else {
+                fallbackPollCount++
+                delayFn(intervalMs)
+            }
         }
     }
 }
