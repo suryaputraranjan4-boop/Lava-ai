@@ -75,10 +75,12 @@ class LavaFileManager(
             "move" -> moveFile(pathOrQuery, targetPath)
             "delete", "remove" -> deleteEntry(pathOrQuery)
             "create_folder", "mkdir", "new_folder" -> createFolder(pathOrQuery)
+            "zip", "compress", "archive" -> compressFolderToZip(pathOrQuery, targetPath)
+            "verify", "verify_file" -> verifyFileIntegrity(pathOrQuery)
             "status", "roots" -> listGrantedRoots()
             else -> FileOpResult(
                 false,
-                "Unsupported file action '$action'. Supported: list, search, open, read, inspect, create, edit, rename, copy, move, delete, create_folder, roots.",
+                "Unsupported file action '$action'. Supported: list, search, open, read, inspect, create, edit, rename, copy, move, delete, create_folder, zip, verify, roots.",
             )
         }
     }
@@ -403,6 +405,182 @@ class LavaFileManager(
         }
     }
 
+    /**
+     * Verifies that a file exists, is non-empty, and is not a partial temporary download.
+     */
+    private fun verifyFileIntegrity(pathOrName: String): FileOpResult {
+        val doc = resolveExistingEntry(pathOrName)
+            ?: return FileOpResult(false, "File '$pathOrName' was not found for verification.")
+        if (doc.isDirectory) {
+            val files = doc.listFiles().filter { it.isFile && it.length() > 0L }
+            return if (files.isNotEmpty()) {
+                FileOpResult(true, "Verified folder '${doc.name}' contains ${files.size} complete file(s).")
+            } else {
+                FileOpResult(false, "Folder '${doc.name}' contains no verified non-empty files.")
+            }
+        }
+        val name = doc.name.orEmpty()
+        val size = doc.length()
+        if (size <= 0L || com.example.execution.VerifiedFileArtifact.hasPartialExtension(name)) {
+            return FileOpResult(false, "File '$name' appears incomplete or empty ($size bytes).")
+        }
+        return FileOpResult(true, "Verified complete file '$name' (${formatBytes(size)}, uri=${doc.uri}).")
+    }
+
+    /**
+     * Compresses a folder (or single file) inside granted SAF storage into a verified .zip archive.
+     */
+    private fun compressFolderToZip(sourcePath: String, targetZipPath: String): FileOpResult {
+        val roots = getGrantedRootsOrFail() ?: return noAccessResult()
+        val src = resolveExistingEntry(sourcePath)
+            ?: return FileOpResult(false, "Source '$sourcePath' was not found to compress.")
+        val writableRoot = roots.firstOrNull { it.canWrite() }
+            ?: return FileOpResult(false, "Granted folder is read-only.")
+
+        val zipName = targetZipPath.trim()
+            .ifBlank { "${src.name ?: "archive"}.zip" }
+            .let { if (it.endsWith(".zip", ignoreCase = true)) it else "$it.zip" }
+        val existingZip = writableRoot.findFile(zipName)
+        existingZip?.delete()
+        val zipDoc = writableRoot.createFile("application/zip", zipName)
+            ?: return FileOpResult(false, "Failed to create ZIP archive '$zipName'.")
+
+        val filesToPack = if (src.isDirectory) {
+            src.listFiles().filter { it.isFile && it.length() >= 0L }
+        } else {
+            listOf(src)
+        }
+        if (filesToPack.isEmpty()) {
+            zipDoc.delete()
+            return FileOpResult(false, "No files found inside '${src.name}' to compress.")
+        }
+
+        val ok = runCatching {
+            context.contentResolver.openOutputStream(zipDoc.uri, "wt")?.use { outStream ->
+                ZipOutputStream(outStream).use { zos ->
+                    for (entryFile in filesToPack) {
+                        val entryName = entryFile.name ?: continue
+                        zos.putNextEntry(ZipEntry(entryName))
+                        context.contentResolver.openInputStream(entryFile.uri)?.use { input ->
+                            input.copyTo(zos)
+                        }
+                        zos.closeEntry()
+                    }
+                    zos.finish()
+                }
+            } ?: return@runCatching false
+            zipDoc.length() > 0L
+        }.getOrDefault(false)
+
+        return if (ok) {
+            FileOpResult(
+                true,
+                "Compressed ${filesToPack.size} file(s) into '$zipName' (${formatBytes(zipDoc.length())}).",
+            )
+        } else {
+            zipDoc.delete()
+            FileOpResult(false, "Failed compressing '${src.name}' into '$zipName'.")
+        }
+    }
+
+    /**
+     * Queries granted SAF folders AND MediaStore Downloads for files matching [nameHint]
+     * so [com.example.execution.IntelligentWaitingMonitor] can verify actual downloaded/saved files.
+     */
+    fun findMatchingVerifiedFiles(
+        nameHint: String? = null,
+        modifiedAfterMs: Long = 0L,
+        maxResults: Int = 12,
+    ): List<com.example.execution.VerifiedFileArtifact> {
+        val hint = nameHint?.trim()?.lowercase(Locale.US).orEmpty()
+        val found = mutableListOf<com.example.execution.VerifiedFileArtifact>()
+
+        val roots = getPersistedTreeUris().mapNotNull { DocumentFile.fromTreeUri(context, it) }
+        for (root in roots) {
+            collectMatchingDocFiles(root, hint, modifiedAfterMs, found, maxResults, depth = 0)
+            if (found.size >= maxResults) break
+        }
+
+        if (found.size < maxResults && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching {
+                val projection = arrayOf(
+                    MediaStore.MediaColumns._ID,
+                    MediaStore.MediaColumns.DISPLAY_NAME,
+                    MediaStore.MediaColumns.SIZE,
+                    MediaStore.MediaColumns.DATE_MODIFIED,
+                )
+                val uri = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+                context.contentResolver.query(
+                    uri,
+                    projection,
+                    null,
+                    null,
+                    "${MediaStore.MediaColumns.DATE_MODIFIED} DESC",
+                )?.use { cursor ->
+                    val idCol = cursor.getColumnIndex(MediaStore.MediaColumns._ID)
+                    val nameCol = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                    val sizeCol = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                    val modCol = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED)
+                    while (cursor.moveToNext() && found.size < maxResults) {
+                        val name = if (nameCol >= 0) cursor.getString(nameCol).orEmpty() else ""
+                        if (name.isBlank()) continue
+                        if (hint.isNotEmpty() && !name.lowercase(Locale.US).contains(hint)) continue
+                        val size = if (sizeCol >= 0) cursor.getLong(sizeCol) else 0L
+                        val modMs = if (modCol >= 0) cursor.getLong(modCol) * 1000L else 0L
+                        if (modifiedAfterMs > 0L && modMs > 0L && modMs < modifiedAfterMs) continue
+                        val id = if (idCol >= 0) cursor.getLong(idCol) else 0L
+                        val itemUri = Uri.withAppendedPath(uri, id.toString()).toString()
+                        if (found.none { it.name.equals(name, ignoreCase = true) && it.sizeBytes == size }) {
+                            found.add(
+                                com.example.execution.VerifiedFileArtifact(
+                                    name = name,
+                                    uriOrPath = itemUri,
+                                    sizeBytes = size,
+                                    isPartialTemp = com.example.execution.VerifiedFileArtifact.hasPartialExtension(name),
+                                    lastModifiedMs = modMs,
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        return found.sortedByDescending { it.lastModifiedMs }
+    }
+
+    private fun collectMatchingDocFiles(
+        dir: DocumentFile,
+        hintLower: String,
+        modifiedAfterMs: Long,
+        out: MutableList<com.example.execution.VerifiedFileArtifact>,
+        maxResults: Int,
+        depth: Int,
+    ) {
+        if (depth > 3 || out.size >= maxResults) return
+        val children = runCatching { dir.listFiles() }.getOrDefault(emptyArray())
+        for (child in children) {
+            if (out.size >= maxResults) break
+            if (child.isDirectory) {
+                collectMatchingDocFiles(child, hintLower, modifiedAfterMs, out, maxResults, depth + 1)
+            } else {
+                val name = child.name.orEmpty()
+                if (name.isBlank()) continue
+                if (hintLower.isNotEmpty() && !name.lowercase(Locale.US).contains(hintLower)) continue
+                val modMs = child.lastModified()
+                if (modifiedAfterMs > 0L && modMs > 0L && modMs < modifiedAfterMs) continue
+                out.add(
+                    com.example.execution.VerifiedFileArtifact(
+                        name = name,
+                        uriOrPath = child.uri.toString(),
+                        sizeBytes = child.length(),
+                        isPartialTemp = com.example.execution.VerifiedFileArtifact.hasPartialExtension(name),
+                        lastModifiedMs = modMs,
+                    )
+                )
+            }
+        }
+    }
+
     private fun getGrantedRootsOrFail(): List<DocumentFile>? {
         val roots = getPersistedTreeUris().mapNotNull { DocumentFile.fromTreeUri(context, it) }
         return roots.takeIf { it.isNotEmpty() }
@@ -584,84 +762,6 @@ class LavaFileManager(
         return baos.toByteArray()
     }
 
-    /**
-     * Resolves the most recently saved image as a real Android `content://` URI from MediaStore
-     * (never raw filesystem paths), preferring recent Gemini / Downloads images when available.
-     */
-    suspend fun findLatestDownloadedImageUri(
-        minTimestampMs: Long = 0L,
-        maxResults: Int = 20,
-    ): MediaStoreImageCandidate? = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-        val minSec = if (minTimestampMs > 0L) (minTimestampMs / 1000L) - 5L else 0L
-        val collected = mutableListOf<MediaStoreImageCandidate>()
-
-        fun queryCollection(collectionUri: android.net.Uri) {
-            runCatching {
-                val projection = buildList {
-                    add(android.provider.MediaStore.MediaColumns._ID)
-                    add(android.provider.MediaStore.MediaColumns.DISPLAY_NAME)
-                    add(android.provider.MediaStore.MediaColumns.MIME_TYPE)
-                    add(android.provider.MediaStore.MediaColumns.DATE_ADDED)
-                    add(android.provider.MediaStore.MediaColumns.DATE_MODIFIED)
-                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
-                        add(android.provider.MediaStore.MediaColumns.RELATIVE_PATH)
-                        add(android.provider.MediaStore.MediaColumns.IS_PENDING)
-                    }
-                }.toTypedArray()
-
-                val sortOrder = "${android.provider.MediaStore.MediaColumns.DATE_MODIFIED} DESC, ${android.provider.MediaStore.MediaColumns.DATE_ADDED} DESC"
-                context.contentResolver.query(collectionUri, projection, null, null, sortOrder)?.use { cursor ->
-                    val idCol = cursor.getColumnIndex(android.provider.MediaStore.MediaColumns._ID)
-                    val nameCol = cursor.getColumnIndex(android.provider.MediaStore.MediaColumns.DISPLAY_NAME)
-                    val mimeCol = cursor.getColumnIndex(android.provider.MediaStore.MediaColumns.MIME_TYPE)
-                    val addedCol = cursor.getColumnIndex(android.provider.MediaStore.MediaColumns.DATE_ADDED)
-                    val modCol = cursor.getColumnIndex(android.provider.MediaStore.MediaColumns.DATE_MODIFIED)
-                    val relCol = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
-                        cursor.getColumnIndex(android.provider.MediaStore.MediaColumns.RELATIVE_PATH)
-                    } else -1
-                    val pendCol = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
-                        cursor.getColumnIndex(android.provider.MediaStore.MediaColumns.IS_PENDING)
-                    } else -1
-
-                    while (cursor.moveToNext() && collected.size < maxResults) {
-                        if (idCol < 0) continue
-                        val isPending = if (pendCol >= 0) cursor.getInt(pendCol) != 0 else false
-                        if (isPending) continue
-                        val mime = if (mimeCol >= 0) cursor.getString(mimeCol).orEmpty() else ""
-                        if (!mime.startsWith("image/", ignoreCase = true)) continue
-                        val id = cursor.getLong(idCol)
-                        val name = if (nameCol >= 0) cursor.getString(nameCol).orEmpty() else "image_$id.png"
-                        val added = if (addedCol >= 0) cursor.getLong(addedCol) else 0L
-                        val mod = if (modCol >= 0) cursor.getLong(modCol) else 0L
-                        val rel = if (relCol >= 0) cursor.getString(relCol).orEmpty() else ""
-                        val itemUri = android.content.ContentUris.withAppendedId(collectionUri, id)
-                        collected.add(
-                            MediaStoreImageCandidate(
-                                contentUriString = itemUri.toString(),
-                                mimeType = mime.ifBlank { "image/*" },
-                                displayName = name,
-                                dateAddedSec = added,
-                                dateModifiedSec = mod,
-                                relativePath = rel,
-                            )
-                        )
-                    }
-                }
-            }
-        }
-
-        queryCollection(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI)
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
-            queryCollection(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI)
-        }
-
-        selectLatestMediaCandidate(
-            candidates = collected,
-            minTimestampSec = minSec,
-            preferRecentGeminiOrDownloads = true,
-        )
-    }
-
     companion object {
         private const val MAX_READ_BYTES = 8L * 1024L * 1024L
 
@@ -830,45 +930,6 @@ class LavaFileManager(
             val kb = bytes / 1024.0
             if (kb < 1024.0) return String.format(Locale.US, "%.1fKB", kb)
             return String.format(Locale.US, "%.1fMB", kb / 1024.0)
-        }
-
-        data class MediaStoreImageCandidate(
-            val contentUriString: String,
-            val mimeType: String,
-            val displayName: String,
-            val dateAddedSec: Long,
-            val dateModifiedSec: Long,
-            val relativePath: String = "",
-        )
-
-        fun selectLatestMediaCandidate(
-            candidates: List<MediaStoreImageCandidate>,
-            minTimestampSec: Long = 0L,
-            preferRecentGeminiOrDownloads: Boolean = true,
-        ): MediaStoreImageCandidate? {
-            if (candidates.isEmpty()) return null
-            val validUriCandidates = candidates.filter {
-                it.contentUriString.startsWith("content://", ignoreCase = true)
-            }
-            val pool = validUriCandidates.ifEmpty { return null }
-            val recent = if (minTimestampSec > 0L) {
-                pool.filter { maxOf(it.dateModifiedSec, it.dateAddedSec) >= minTimestampSec }
-                    .ifEmpty { pool }
-            } else {
-                pool
-            }
-            return recent.maxByOrNull { item ->
-                val ts = maxOf(item.dateModifiedSec, item.dateAddedSec)
-                val pathLow = (item.relativePath + "/" + item.displayName).lowercase(Locale.US)
-                val bonus = if (preferRecentGeminiOrDownloads &&
-                    (pathLow.contains("gemini") || pathLow.contains("download") || pathLow.contains("pictures"))
-                ) {
-                    2L
-                } else {
-                    0L
-                }
-                ts * 10L + bonus
-            }
         }
     }
 }

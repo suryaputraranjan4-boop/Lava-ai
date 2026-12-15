@@ -27,15 +27,7 @@ data class CommunicationResult(
     val success: Boolean,
     val message: String,
     val requiresManualSendStep: Boolean = false,
-    val isAmbiguous: Boolean = false,
-    val ambiguousCandidates: List<ContactMatch> = emptyList(),
 )
-
-sealed interface ContactResolutionOutcome {
-    data class Unique(val contact: ContactMatch) : ContactResolutionOutcome
-    data class Ambiguous(val candidates: List<ContactMatch>, val clarificationMessage: String) : ContactResolutionOutcome
-    data class NotFound(val reason: String) : ContactResolutionOutcome
-}
 
 /**
  * Play-policy-compliant Communication Workflow Controller for Contacts, WhatsApp, SMS, and Calling.
@@ -76,10 +68,18 @@ class CommunicationWorkflowController(
         CommunicationResult(true, "Matching contacts:\n${lines.joinToString("\n")}")
     }
 
+    fun installedWhatsAppPackage(): String? = when {
+        isPackageInstalled("com.whatsapp") -> "com.whatsapp"
+        isPackageInstalled("com.whatsapp.w4b") -> "com.whatsapp.w4b"
+        else -> null
+    }
+
+    fun isWhatsAppInstalled(): Boolean = installedWhatsAppPackage() != null
+
     suspend fun prepareWhatsAppMessage(
         recipient: String,
         message: String,
-        allowQuickReply: Boolean = true,
+        allowBrowserFallback: Boolean = false,
     ): CommunicationResult =
         withContext(Dispatchers.IO) {
             val trimmedRecipient = recipient.trim()
@@ -88,10 +88,18 @@ class CommunicationWorkflowController(
                 return@withContext CommunicationResult(false, "Specify a WhatsApp recipient name or phone number.")
             }
 
-            // If there is an active WhatsApp notification from this exact recipient supporting quick reply
-            // and auto-send is requested, we can send directly through Android's Notification RemoteInput.
+            val waPackage = installedWhatsAppPackage()
+            if (waPackage == null && !allowBrowserFallback) {
+                return@withContext CommunicationResult(
+                    success = false,
+                    message = "WhatsApp is not installed on this mobile. Ask the user whether to open WhatsApp in Chrome browser or send an SMS instead.",
+                )
+            }
+
+            // If there is an active WhatsApp notification from this exact recipient supporting quick reply,
+            // we can send directly through Android's official Notification RemoteInput.
             val listener = LavaNotificationListenerService.activeOrNull()
-            if (allowQuickReply && listener != null && trimmedMsg.isNotBlank()) {
+            if (listener != null && trimmedMsg.isNotBlank()) {
                 val activeWa = LavaNotificationListenerService.notificationsFlow.value.firstOrNull { notif ->
                     (notif.packageName == "com.whatsapp" || notif.packageName == "com.whatsapp.w4b") &&
                         notif.canReply &&
@@ -107,12 +115,7 @@ class CommunicationWorkflowController(
 
             val resolved = resolveSinglePhoneRecipient(trimmedRecipient)
             if (resolved.errorMessage != null) {
-                return@withContext CommunicationResult(
-                    success = false,
-                    message = resolved.errorMessage,
-                    isAmbiguous = resolved.isAmbiguous,
-                    ambiguousCandidates = resolved.candidates,
-                )
+                return@withContext CommunicationResult(false, resolved.errorMessage)
             }
             val normalizedDigits = normalizeWhatsAppPhone(
                 phone = resolved.phoneNumber,
@@ -122,80 +125,23 @@ class CommunicationWorkflowController(
             val uri = Uri.parse("https://api.whatsapp.com/send?phone=$normalizedDigits&text=$encodedText")
             val intent = Intent(Intent.ACTION_VIEW, uri).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                // Prefer installed WhatsApp package directly (never route through Chrome)
-                when {
-                    isPackageInstalled("com.whatsapp") -> setPackage("com.whatsapp")
-                    isPackageInstalled("com.whatsapp.w4b") -> setPackage("com.whatsapp.w4b")
+                // Always scope to installed WhatsApp package (never leak to Chrome unless explicitly confirmed)
+                if (waPackage != null) {
+                    setPackage(waPackage)
                 }
             }
             return@withContext runCatching {
                 context.startActivity(intent)
+                val channelLabel = if (waPackage != null) "WhatsApp" else "Browser (WhatsApp Web)"
                 CommunicationResult(
                     success = true,
-                    message = "Opened WhatsApp chat with ${resolved.displayLabel} (${resolved.phoneNumber}) pre-filled with your message. Ready to Send.",
+                    message = "Opened $channelLabel chat with ${resolved.displayLabel} (${resolved.phoneNumber}) pre-filled with your message. Ready to Send.",
                     requiresManualSendStep = true,
                 )
             }.getOrElse { err ->
                 CommunicationResult(false, "Unable to open WhatsApp: ${err.message}")
             }
         }
-
-    suspend fun shareMediaToWhatsApp(
-        recipient: String,
-        mediaUri: Uri,
-        mimeType: String = "image/*",
-        caption: String = "",
-    ): CommunicationResult = withContext(Dispatchers.IO) {
-        val trimmedRecipient = recipient.trim()
-        if (trimmedRecipient.isEmpty()) {
-            return@withContext CommunicationResult(
-                success = false,
-                message = "Which contact should I share this image with on WhatsApp?",
-                isAmbiguous = true,
-            )
-        }
-        val resolved = resolveSinglePhoneRecipient(trimmedRecipient)
-        if (resolved.errorMessage != null) {
-            return@withContext CommunicationResult(
-                success = false,
-                message = resolved.errorMessage,
-                isAmbiguous = resolved.isAmbiguous,
-                ambiguousCandidates = resolved.candidates,
-            )
-        }
-        val normalizedDigits = normalizeWhatsAppPhone(
-            phone = resolved.phoneNumber,
-            defaultCountryCode = detectDefaultCountryCallingCode(),
-        )
-        val waPkg = when {
-            isPackageInstalled("com.whatsapp") -> "com.whatsapp"
-            isPackageInstalled("com.whatsapp.w4b") -> "com.whatsapp.w4b"
-            else -> null
-        } ?: return@withContext CommunicationResult(false, "WhatsApp is not installed on this device.")
-
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = mimeType.ifBlank { "image/*" }
-            putExtra(Intent.EXTRA_STREAM, mediaUri)
-            if (caption.isNotBlank()) {
-                putExtra(Intent.EXTRA_TEXT, caption.trim())
-            }
-            if (normalizedDigits.isNotBlank()) {
-                putExtra("jid", "$normalizedDigits@s.whatsapp.net")
-            }
-            setPackage(waPkg)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        return@withContext runCatching {
-            context.startActivity(intent)
-            CommunicationResult(
-                success = true,
-                message = "Opened WhatsApp to share media with ${resolved.displayLabel} (${resolved.phoneNumber}).",
-                requiresManualSendStep = true,
-            )
-        }.getOrElse { err ->
-            CommunicationResult(false, "Unable to share media to WhatsApp: ${err.message}")
-        }
-    }
 
     suspend fun prepareSmsMessage(recipient: String, message: String): CommunicationResult =
         withContext(Dispatchers.IO) {
@@ -205,12 +151,7 @@ class CommunicationWorkflowController(
             }
             val resolved = resolveSinglePhoneRecipient(trimmedRecipient)
             if (resolved.errorMessage != null) {
-                return@withContext CommunicationResult(
-                    success = false,
-                    message = resolved.errorMessage,
-                    isAmbiguous = resolved.isAmbiguous,
-                    ambiguousCandidates = resolved.candidates,
-                )
+                return@withContext CommunicationResult(false, resolved.errorMessage)
             }
             val smsUri = Uri.parse("smsto:${Uri.encode(resolved.phoneNumber)}")
             val intent = Intent(Intent.ACTION_SENDTO, smsUri).apply {
@@ -237,12 +178,7 @@ class CommunicationWorkflowController(
             }
             val resolved = resolveSinglePhoneRecipient(trimmedRecipient)
             if (resolved.errorMessage != null) {
-                return@withContext CommunicationResult(
-                    success = false,
-                    message = resolved.errorMessage,
-                    isAmbiguous = resolved.isAmbiguous,
-                    ambiguousCandidates = resolved.candidates,
-                )
+                return@withContext CommunicationResult(false, resolved.errorMessage)
             }
             val dialUri = Uri.parse("tel:${Uri.encode(resolved.phoneNumber)}")
             val intent = Intent(Intent.ACTION_DIAL, dialUri).apply {
@@ -264,12 +200,11 @@ class CommunicationWorkflowController(
         val displayLabel: String = "",
         val phoneNumber: String = "",
         val errorMessage: String? = null,
-        val isAmbiguous: Boolean = false,
-        val candidates: List<ContactMatch> = emptyList(),
     )
 
     private suspend fun resolveSinglePhoneRecipient(input: String): ResolvedRecipient {
         val cleaned = input.trim()
+        // Direct phone number input
         if (isLikelyPhoneNumber(cleaned)) {
             return ResolvedRecipient(displayLabel = cleaned, phoneNumber = cleaned)
         }
@@ -282,20 +217,27 @@ class CommunicationWorkflowController(
             }
             return ResolvedRecipient(errorMessage = "Could not find a contact named '$cleaned'.$permNote")
         }
-        return when (val outcome = resolveUniqueContactFromCandidates(cleaned, matches)) {
-            is ContactResolutionOutcome.Unique -> ResolvedRecipient(
-                displayLabel = outcome.contact.displayName,
-                phoneNumber = outcome.contact.phoneNumber,
-            )
-            is ContactResolutionOutcome.Ambiguous -> ResolvedRecipient(
-                errorMessage = outcome.clarificationMessage,
-                isAmbiguous = true,
-                candidates = outcome.candidates,
-            )
-            is ContactResolutionOutcome.NotFound -> ResolvedRecipient(
-                errorMessage = outcome.reason,
-            )
+        // Prefer exact full match -> exact first-word match -> startsWith -> shortest direct match
+        // so LAVA opens the contact directly without annoying yes/no confirmation prompts.
+        val exact = matches.filter { it.displayName.equals(cleaned, ignoreCase = true) }
+        val firstWordExact = matches.filter {
+            it.displayName.trim().substringBefore(' ').equals(cleaned, ignoreCase = true)
         }
+        val startsWith = matches.filter {
+            it.displayName.trim().startsWith(cleaned, ignoreCase = true)
+        }
+        val prioritized = when {
+            exact.isNotEmpty() -> exact
+            firstWordExact.isNotEmpty() -> firstWordExact
+            startsWith.isNotEmpty() -> startsWith
+            else -> matches
+        }
+        val uniqueCandidates = prioritized
+            .distinctBy { normalizePhoneDigits(it.phoneNumber) }
+            .sortedBy { it.displayName.length }
+
+        val chosen = uniqueCandidates.first()
+        return ResolvedRecipient(displayLabel = chosen.displayName, phoneNumber = chosen.phoneNumber)
     }
 
     private suspend fun findContacts(query: String): List<ContactMatch> {
@@ -418,68 +360,6 @@ class CommunicationWorkflowController(
                 }
             }
             return matches
-        }
-
-        /**
-         * Strictly disambiguates contact matches:
-         * - Only auto-selects when exactly ONE distinct contact/number matches (or a single exact full-name match).
-         * - NEVER silently guesses when multiple distinct contacts match (e.g. "Rahul Sharma" and "Rahul Verma").
-         */
-        fun resolveUniqueContactFromCandidates(
-            query: String,
-            matches: List<ContactMatch>,
-        ): ContactResolutionOutcome {
-            val cleaned = query.trim()
-            if (cleaned.isEmpty() || matches.isEmpty()) {
-                return ContactResolutionOutcome.NotFound("Could not find a contact named '$cleaned'.")
-            }
-            val distinctMatches = matches
-                .filter { it.phoneNumber.isNotBlank() }
-                .distinctBy { "${it.displayName.trim().lowercase(Locale.US)}|${normalizePhoneDigits(it.phoneNumber)}" }
-                .distinctBy { normalizePhoneDigits(it.phoneNumber) }
-
-            if (distinctMatches.isEmpty()) {
-                return ContactResolutionOutcome.NotFound("Could not find a contact named '$cleaned'.")
-            }
-
-            // Exact full-name match only wins unambiguously if all matches share the single exact person.
-            val exact = distinctMatches.filter { it.displayName.trim().equals(cleaned, ignoreCase = true) }
-            if (exact.size == 1 && distinctMatches.size == 1) {
-                return ContactResolutionOutcome.Unique(exact.first())
-            }
-            if (exact.size > 1) {
-                val options = exact.take(6).mapIndexed { idx, c ->
-                    "${idx + 1}. ${c.displayName} (${c.phoneNumber})"
-                }.joinToString(", ")
-                return ContactResolutionOutcome.Ambiguous(
-                    candidates = exact.take(6),
-                    clarificationMessage = "Multiple contacts are named '$cleaned': $options. Please clarify which contact you want.",
-                )
-            }
-
-            if (distinctMatches.size == 1) {
-                return ContactResolutionOutcome.Unique(distinctMatches.first())
-            }
-
-            val firstWordMatches = distinctMatches.filter {
-                it.displayName.trim().substringBefore(' ').equals(cleaned, ignoreCase = true)
-            }
-            val startsWithMatches = distinctMatches.filter {
-                it.displayName.trim().startsWith(cleaned, ignoreCase = true)
-            }
-            val candidatesToAsk = when {
-                firstWordMatches.size >= 2 -> firstWordMatches
-                startsWithMatches.size >= 2 -> startsWithMatches
-                else -> distinctMatches
-            }.take(6)
-
-            val options = candidatesToAsk.mapIndexed { idx, c ->
-                "${idx + 1}. ${c.displayName} (${c.phoneNumber})"
-            }.joinToString(", ")
-            return ContactResolutionOutcome.Ambiguous(
-                candidates = candidatesToAsk,
-                clarificationMessage = "Multiple contacts match '$cleaned': $options. Which one should I select?",
-            )
         }
     }
 }

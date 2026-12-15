@@ -23,15 +23,33 @@ import com.example.screen.PixelBounds
 import com.example.screen.PrecisionCoordinateMapper
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.onCompletion
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.min
 
 private const val TAG = "LavaAccessibilitySvc"
+
+/**
+ * Lightweight, active-gated Accessibility screen change event emitted ONLY while
+ * an execution or waiting observer is actively listening (zero background scraping when idle).
+ */
+data class AccessibilityScreenEvent(
+    val eventType: Int,
+    val packageName: String?,
+    val className: String?,
+    val text: String?,
+    val timestampMs: Long = System.currentTimeMillis(),
+)
 
 data class RefinedTouchTarget(
     val pixelX: Int,
@@ -1019,7 +1037,28 @@ class LavaAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // On-demand inspection during active commands; zero continuous background scraping.
+        // Zero background work when idle: emit lightweight metadata ONLY while an execution
+        // verification or event-driven waiting observer is actively subscribed.
+        if (event == null || activeEventObservers.get() <= 0) return
+        val type = event.eventType
+        val isRelevant = type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+            type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
+            type == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED ||
+            type == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED ||
+            type == AccessibilityEvent.TYPE_VIEW_CLICKED ||
+            type == AccessibilityEvent.TYPE_VIEW_SCROLLED
+        if (!isRelevant) return
+        val textPreview = event.text?.firstOrNull()?.toString()?.trim()?.take(80)
+            ?: event.contentDescription?.toString()?.trim()?.take(80)
+        _screenEvents.tryEmit(
+            AccessibilityScreenEvent(
+                eventType = type,
+                packageName = event.packageName?.toString(),
+                className = event.className?.toString(),
+                text = textPreview,
+                timestampMs = System.currentTimeMillis(),
+            )
+        )
     }
 
     override fun onInterrupt() {
@@ -1032,6 +1071,25 @@ class LavaAccessibilityService : AccessibilityService() {
         }
         Log.i(TAG, "LavaAccessibilityService disconnected.")
         super.onDestroy()
+    }
+
+    /**
+     * Collects both the compact [ScreenUiSnapshot] and structured visible [UiElementSnapshot]s
+     * for parallel [com.example.screen.PerceptionFusionEngine] fusion.
+     */
+    fun collectVisibleElementSnapshots(
+        geometry: DisplayGeometry = PrecisionCoordinateMapper.currentDisplayGeometry(this),
+    ): Pair<ScreenUiSnapshot?, List<UiElementSnapshot>> {
+        val snap = captureScreenStateSnapshot(geometry)
+        val roots = collectActiveRoots()
+        if (roots.isEmpty()) return snap to emptyList()
+        val screenRect = Rect(0, 0, geometry.widthPx, geometry.heightPx)
+        val liveNodes = ArrayList<AccessibilityNodeInfo>(64)
+        val snapshots = ArrayList<UiElementSnapshot>(64)
+        for (root in roots) {
+            collectInteractiveNodes(root, screenRect, liveNodes, snapshots, depth = 0)
+        }
+        return snap to snapshots
     }
 
     fun captureScreenStateSnapshot(
@@ -1869,175 +1927,6 @@ class LavaAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Finds the active AI/prompt composer field (e.g. Gemini "Ask Gemini" input box), injects [promptText],
-     * and optionally taps the Submit/Send action button or triggers IME Enter.
-     */
-    suspend fun findAndTypeIntoPromptInput(
-        promptText: String,
-        targetPackage: String?,
-        geometry: DisplayGeometry,
-        submitAfterTyping: Boolean = true,
-    ): Pair<Boolean, String> {
-        val cleanPrompt = promptText.trim()
-        if (cleanPrompt.isEmpty()) return false to "Prompt text is empty."
-        val screenRect = Rect(0, 0, geometry.widthPx, geometry.heightPx)
-
-        fun collectAll(): Pair<List<AccessibilityNodeInfo>, List<UiElementSnapshot>> {
-            val live = ArrayList<AccessibilityNodeInfo>(80)
-            val snaps = ArrayList<UiElementSnapshot>(80)
-            collectActiveRoots().forEach { root ->
-                collectInteractiveNodes(root, screenRect, live, snaps, depth = 0)
-            }
-            return live to snaps
-        }
-
-        var typedComposerSnap: UiElementSnapshot? = null
-        var typedOk = false
-        for (attempt in 0 until 18) {
-            val (liveNodes, snapshots) = collectAll()
-            var bestNode: AccessibilityNodeInfo? = null
-            var bestSnap: UiElementSnapshot? = null
-            var bestScore = 0
-
-            snapshots.forEachIndexed { idx, snap ->
-                if (!snap.isEnabled) return@forEachIndexed
-                if (!targetPackage.isNullOrBlank() &&
-                    !snap.packageName.isNullOrBlank() &&
-                    !snap.packageName.equals(targetPackage, ignoreCase = true)
-                ) {
-                    return@forEachIndexed
-                }
-                val isEdit = snap.isEditable || snap.className?.contains("EditText", ignoreCase = true) == true
-                if (!isEdit) return@forEachIndexed
-
-                val idLow = snap.viewIdResourceName?.substringAfterLast('/')?.lowercase(Locale.US).orEmpty()
-                val hintLow = snap.hintText?.lowercase(Locale.US).orEmpty()
-                val descLow = snap.contentDescription?.lowercase(Locale.US).orEmpty()
-                val combined = "$idLow $hintLow $descLow"
-
-                var score = 50
-                if (combined.contains("gemini") || combined.contains("ask") || combined.contains("prompt") ||
-                    combined.contains("composer") || combined.contains("query") || combined.contains("input")
-                ) {
-                    score += 80
-                }
-                if (snap.centerY > geometry.heightPx * 0.45f) score += 25
-                if (score > bestScore) {
-                    bestScore = score
-                    bestNode = liveNodes.getOrNull(idx)
-                    bestSnap = snap
-                }
-            }
-
-            val inputNode = bestNode ?: findInputTargetNode()
-            if (inputNode != null && inputNode.isEnabled) {
-                performNativeClick(inputNode)
-                inputNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-                val args = Bundle().apply {
-                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, cleanPrompt)
-                }
-                if (inputNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
-                    typedComposerSnap = bestSnap
-                    typedOk = true
-                    break
-                }
-            }
-            if (attempt < 17) delay(120L)
-        }
-
-        if (!typedOk) {
-            return false to "Could not find an active prompt input box on screen."
-        }
-
-        if (!submitAfterTyping) {
-            return true to "Entered prompt into input box."
-        }
-
-        delay(140L)
-        val beforeSubmitDigest = captureScreenStateSnapshot(geometry)?.digest
-        var submitNode: AccessibilityNodeInfo? = null
-        var submitSnap: UiElementSnapshot? = null
-
-        for (poll in 0 until 10) {
-            val (liveNow, snapsNow) = collectAll()
-            var bestSubmitScore = 0
-            var bestIdx = -1
-            snapsNow.forEachIndexed { idx, snap ->
-                if (!snap.isEnabled || snap.isEditable) return@forEachIndexed
-                if (!targetPackage.isNullOrBlank() &&
-                    !snap.packageName.isNullOrBlank() &&
-                    !snap.packageName.equals(targetPackage, ignoreCase = true)
-                ) {
-                    return@forEachIndexed
-                }
-                val idLow = snap.viewIdResourceName?.substringAfterLast('/')?.lowercase(Locale.US).orEmpty()
-                val textLow = snap.text?.trim()?.lowercase(Locale.US).orEmpty()
-                val descLow = snap.contentDescription?.trim()?.lowercase(Locale.US).orEmpty()
-                val combined = "$idLow $textLow $descLow"
-                if (combined.contains("mic") || combined.contains("voice") || combined.contains("camera") ||
-                    combined.contains("attach") || combined.contains("gallery") || combined.contains("photo") ||
-                    combined.contains("stop") || combined.contains("live")
-                ) {
-                    return@forEachIndexed
-                }
-
-                var score = 0
-                if (combined.contains("send") || combined.contains("submit") || combined.contains("generate")) {
-                    score += 130
-                }
-                val composer = typedComposerSnap
-                if (composer != null && (snap.canNativeClick || snap.isClickable || snap.parentClickable)) {
-                    val nearRow = kotlin.math.abs(snap.centerY - composer.centerY) <= kotlin.math.max(composer.height * 1.4f, 120f)
-                    val onRight = snap.centerX >= geometry.widthPx * 0.72f
-                    if (nearRow && onRight && score == 0) {
-                        score = 75
-                    }
-                }
-                if (score > bestSubmitScore) {
-                    bestSubmitScore = score
-                    bestIdx = idx
-                }
-            }
-
-            if (bestIdx >= 0) {
-                submitNode = liveNow.getOrNull(bestIdx)
-                submitSnap = snapsNow[bestIdx]
-                break
-            }
-            delay(100L)
-        }
-
-        val submitted = if (submitSnap != null) {
-            performNativeClick(submitNode) ||
-                performTap(submitSnap.centerX.toFloat(), submitSnap.centerY.toFloat(), 80L)
-        } else {
-            val focusedInput = findInputTargetNode()
-            focusedInput != null &&
-                android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R &&
-                focusedInput.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
-        }
-
-        if (!submitted) {
-            return false to "Entered prompt, but could not trigger Submit button."
-        }
-
-        var changed = false
-        repeat(10) {
-            delay(100L)
-            val afterDigest = captureScreenStateSnapshot(geometry)?.digest
-            if (beforeSubmitDigest != null && afterDigest != null && afterDigest != beforeSubmitDigest) {
-                changed = true
-                return@repeat
-            }
-        }
-        return true to if (changed) {
-            "Submitted prompt in ${targetPackage ?: "app"} and verified submission."
-        } else {
-            "Entered and submitted prompt."
-        }
-    }
-
-    /**
      * Universally searches inside the currently open app: clicks a collapsed Search icon/bar if needed,
      * actively polls (100ms) for the editable search field, enters [query], submits via IME Enter
      * (with suggestion/submit fallback), and verifies the screen actually updated before returning true.
@@ -2568,6 +2457,23 @@ class LavaAccessibilityService : AccessibilityService() {
         @Volatile
         var activeService: LavaAccessibilityService? = null
             private set
+
+        private val activeEventObservers = AtomicInteger(0)
+
+        private val _screenEvents = MutableSharedFlow<AccessibilityScreenEvent>(
+            replay = 0,
+            extraBufferCapacity = 24,
+            onBufferOverflow = BufferOverflow.DROP_OLDEST,
+        )
+
+        /**
+         * Subscribes to lightweight Accessibility window/content/notification events.
+         * Automatically enables event emission while at least one collector is active
+         * and disables it immediately when all collectors cancel (zero idle overhead).
+         */
+        fun observeScreenEvents(): Flow<AccessibilityScreenEvent> = _screenEvents
+            .onStart { activeEventObservers.incrementAndGet() }
+            .onCompletion { activeEventObservers.decrementAndGet().coerceAtLeast(0) }
 
         fun isEnabled(context: Context): Boolean {
             if (activeService != null) return true

@@ -15,7 +15,6 @@ import android.view.animation.AccelerateInterpolator
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.PathInterpolator
 import com.example.execution.StepExecutionOverlayState
-import com.example.screen.PixelBounds
 import com.example.screen.PrecisionCoordinateMapper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -243,68 +242,6 @@ class LavaVisualizationOverlayManager(
             dockView?.setPresentation(OverlayPresentationState.ACTIVE_EXPLAINING)
             startBeatPlaybackLoop(plan, startIndex = 0)
         }
-    }
-
-    /**
-     * Draws a crisp non-destructive circular visual highlight ring around an identified on-screen
-     * element WITHOUT dispatching any tap or click gesture.
-     */
-    fun showCircleHighlightOverlay(
-        targetLabel: String,
-        bounds: PixelBounds?,
-        centerX: Int,
-        centerY: Int,
-        widthPx: Int,
-        heightPx: Int,
-    ): Boolean {
-        if (!hasOverlayPermission()) return false
-        val safeW = widthPx.coerceAtLeast(1).toFloat()
-        val safeH = heightPx.coerceAtLeast(1).toFloat()
-        val normBounds = if (bounds != null && bounds.width > 4 && bounds.height > 4) {
-            val padX = (bounds.width * 0.08f).coerceAtLeast(8f)
-            val padY = (bounds.height * 0.08f).coerceAtLeast(8f)
-            NormRect(
-                left = ((bounds.left - padX) / safeW).coerceIn(0.01f, 0.96f),
-                top = ((bounds.top - padY) / safeH).coerceIn(0.01f, 0.96f),
-                right = ((bounds.right + padX) / safeW).coerceIn(0.04f, 0.99f),
-                bottom = ((bounds.bottom + padY) / safeH).coerceIn(0.04f, 0.99f),
-            ).clamped()
-        } else {
-            val cx = (centerX.toFloat() / safeW).coerceIn(0.05f, 0.95f)
-            val cy = (centerY.toFloat() / safeH).coerceIn(0.05f, 0.95f)
-            NormRect(cx - 0.05f, cy - 0.035f, cx + 0.05f, cy + 0.035f).clamped()
-        }
-
-        val cleanLabel = targetLabel.trim().ifBlank { "Target" }
-        val plan = VisualExplanationPlan(
-            id = "circle_${System.currentTimeMillis()}",
-            topic = cleanLabel,
-            summary = "Highlighted \"$cleanLabel\"",
-            mode = VisualizationMode.TAP_GUIDE,
-            subjectBounds = normBounds,
-            scene3d = null,
-            beats = listOf(
-                VisualBeat(
-                    id = "circle_beat_0",
-                    index = 0,
-                    narration = "Highlighted \"$cleanLabel\" visually (no tap performed).",
-                    durationMs = 4500L,
-                    awaitUserTap = false,
-                    marks = listOf(
-                        ScreenMark(
-                            id = "circle_mark_0",
-                            kind = ScreenMarkKind.RING,
-                            to = NormPoint(normBounds.centerX, normBounds.centerY).clamped(),
-                            bounds = normBounds,
-                            label = cleanLabel,
-                            tone = LavaVisualTone.MOLTEN_ORANGE,
-                        )
-                    ),
-                )
-            ),
-        )
-        presentPlan(plan)
-        return true
     }
 
     fun notifyVoiceSpeakingChanged(speaking: Boolean) {
