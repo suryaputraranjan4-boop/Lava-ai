@@ -67,6 +67,11 @@ object LavaMemoryTypes {
     const val UI_SELECTOR = "UI_SELECTOR"
     const val SKILL = "SKILL"
     const val GESTURE_CALIBRATION = "GESTURE_CALIBRATION"
+    const val SCREEN_PATTERN = "SCREEN_PATTERN"
+    const val ACTION_OUTCOME = "ACTION_OUTCOME"
+    const val WORKFLOW = "WORKFLOW"
+    const val FAILURE_MEMORY = "FAILURE_MEMORY"
+    const val EXECUTION_CHECKPOINT = "EXECUTION_CHECKPOINT"
 }
 
 data class LearnedUiSelector(
@@ -1233,6 +1238,148 @@ class LavaMemoryStore internal constructor(
                     .put("sampleCount", prevCount + 1)
                     .toString(),
                 createdAt = existing?.createdAt ?: now,
+                updatedAt = now,
+            )
+        )
+    }
+
+    suspend fun recordVerifiedActionOutcome(
+        appPackage: String,
+        screenContext: String?,
+        goalDescription: String,
+        executionMethod: String,
+        recognitionMethod: String,
+        verificationSummary: String,
+        sessionId: String,
+    ) {
+        val sanitizedGoal = LavaMemoryHelper.sanitizeForStorage(goalDescription, maxChars = 180)
+        val sanitizedVerify = LavaMemoryHelper.sanitizeForStorage(verificationSummary, maxChars = 220)
+        if (sanitizedGoal.isBlank() || sanitizedGoal.contains("[REDACTED_SECRET]")) return
+        val now = System.currentTimeMillis()
+        dao.upsert(
+            LavaMemoryRecord(
+                id = "outcome_${UUID.randomUUID().toString().take(12)}",
+                memoryType = LavaMemoryTypes.ACTION_OUTCOME,
+                sessionId = sessionId,
+                role = "SYSTEM",
+                content = "$sanitizedGoal -> $sanitizedVerify",
+                appPackage = appPackage.takeIf { it.isNotBlank() },
+                screenContext = screenContext?.take(120),
+                metadataJson = JSONObject()
+                    .put("executionMethod", executionMethod)
+                    .put("recognitionMethod", recognitionMethod)
+                    .put("status", "VERIFIED")
+                    .toString(),
+                createdAt = now,
+                updatedAt = now,
+            )
+        )
+    }
+
+    suspend fun recordExecutionFailure(
+        appPackage: String?,
+        screenContext: String?,
+        goalDescription: String,
+        executionMethod: String,
+        reason: String,
+        sessionId: String,
+    ) {
+        val sanitizedGoal = LavaMemoryHelper.sanitizeForStorage(goalDescription, maxChars = 160)
+        val sanitizedReason = LavaMemoryHelper.sanitizeForStorage(reason, maxChars = 220)
+        if (sanitizedGoal.isBlank() || sanitizedReason.contains("[REDACTED_SECRET]")) return
+        val now = System.currentTimeMillis()
+        dao.upsert(
+            LavaMemoryRecord(
+                id = "fail_${UUID.randomUUID().toString().take(12)}",
+                memoryType = LavaMemoryTypes.FAILURE_MEMORY,
+                sessionId = sessionId,
+                role = "SYSTEM",
+                content = "$sanitizedGoal failed: $sanitizedReason",
+                appPackage = appPackage?.takeIf { it.isNotBlank() },
+                screenContext = screenContext?.take(120),
+                metadataJson = JSONObject()
+                    .put("executionMethod", executionMethod)
+                    .put("status", "FAILED")
+                    .toString(),
+                createdAt = now,
+                updatedAt = now,
+            )
+        )
+    }
+
+    suspend fun saveScreenPattern(
+        appPackage: String,
+        screenContext: String,
+        patternSummary: String,
+        sessionId: String,
+    ) {
+        if (appPackage.isBlank() || patternSummary.isBlank()) return
+        val sanitized = LavaMemoryHelper.sanitizeForStorage(patternSummary, maxChars = 220)
+        if (sanitized.isBlank() || sanitized.contains("[REDACTED_SECRET]")) return
+        val key = screenContext.lowercase(Locale.US).replace(Regex("""[^a-z0-9]+"""), "_").take(36)
+        val id = "pattern_${appPackage.lowercase(Locale.US)}_$key"
+        val existing = dao.getById(id)
+        val now = System.currentTimeMillis()
+        dao.upsert(
+            LavaMemoryRecord(
+                id = id,
+                memoryType = LavaMemoryTypes.SCREEN_PATTERN,
+                sessionId = sessionId,
+                role = "SYSTEM",
+                content = sanitized,
+                appPackage = appPackage,
+                screenContext = screenContext.take(120),
+                metadataJson = JSONObject().put("seenCount", 1).toString(),
+                createdAt = existing?.createdAt ?: now,
+                updatedAt = now,
+            )
+        )
+    }
+
+    suspend fun saveVerifiedWorkflow(
+        appPackage: String?,
+        commandSummary: String,
+        verifiedGoalDescriptions: List<String>,
+        sessionId: String,
+    ) {
+        val sanitizedCmd = LavaMemoryHelper.sanitizeForStorage(commandSummary, maxChars = 180)
+        if (sanitizedCmd.isBlank() || verifiedGoalDescriptions.isEmpty() || sanitizedCmd.contains("[REDACTED_SECRET]")) return
+        val key = sanitizedCmd.lowercase(Locale.US).replace(Regex("""[^a-z0-9]+"""), "_").take(42)
+        val id = "workflow_$key"
+        val existing = dao.getById(id)
+        val now = System.currentTimeMillis()
+        dao.upsert(
+            LavaMemoryRecord(
+                id = id,
+                memoryType = LavaMemoryTypes.WORKFLOW,
+                sessionId = sessionId,
+                role = "SYSTEM",
+                content = "$sanitizedCmd :: ${verifiedGoalDescriptions.joinToString(" -> ").take(260)}",
+                appPackage = appPackage?.takeIf { it.isNotBlank() },
+                metadataJson = JSONObject().put("steps", verifiedGoalDescriptions.size).toString(),
+                createdAt = existing?.createdAt ?: now,
+                updatedAt = now,
+            )
+        )
+    }
+
+    suspend fun saveExecutionCheckpoint(
+        taskCommand: String,
+        checkpointSummary: String,
+        sessionId: String,
+    ) {
+        val sanitized = LavaMemoryHelper.sanitizeForStorage(checkpointSummary, maxChars = 280)
+        if (sanitized.isBlank() || sanitized.contains("[REDACTED_SECRET]")) return
+        val now = System.currentTimeMillis()
+        dao.upsert(
+            LavaMemoryRecord(
+                id = "checkpoint_latest",
+                memoryType = LavaMemoryTypes.EXECUTION_CHECKPOINT,
+                sessionId = sessionId,
+                role = "SYSTEM",
+                content = sanitized,
+                screenContext = LavaMemoryHelper.sanitizeForStorage(taskCommand, maxChars = 100),
+                createdAt = now,
                 updatedAt = now,
             )
         )

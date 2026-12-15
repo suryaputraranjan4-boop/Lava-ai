@@ -15,6 +15,8 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import com.example.data.LavaMemoryHelper
 import com.example.data.LearnedUiSelector
+import com.example.execution.SemanticUiRole
+import com.example.execution.UniversalSemanticClassifier
 import com.example.model.ScrollDirection
 import com.example.screen.DisplayGeometry
 import com.example.screen.PixelBounds
@@ -121,6 +123,7 @@ data class DirectAccessibilityMatch(
     val element: UiElementSnapshot? = null,
     val matchedIndex: Int? = null,
     val matchedSelectorId: String? = null,
+    val semanticRole: SemanticUiRole = SemanticUiRole.UNKNOWN,
     val score: Int = 0,
     val reason: String = "",
     val staleSelectorIds: List<String> = emptyList(),
@@ -136,6 +139,7 @@ data class ResolvedAccessibilityNodeResult(
     val className: String? = null,
     val packageName: String? = null,
     val hintText: String? = null,
+    val semanticRole: SemanticUiRole = SemanticUiRole.UNKNOWN,
     val isSearchControl: Boolean = false,
     val canPerformNativeClick: Boolean = false,
     val canPerformNativeLongClick: Boolean = false,
@@ -271,6 +275,7 @@ object AccessibilityUiMatcher {
         heightPx: Int,
         activePackage: String?,
         candidates: List<UiElementSnapshot>,
+        expectedRole: SemanticUiRole = SemanticUiRole.UNKNOWN,
     ): DirectAccessibilityMatch {
         val normalizedQuery = targetQuery.trim().lowercase(Locale.US)
         if (normalizedQuery.isEmpty() || candidates.isEmpty()) {
@@ -296,13 +301,34 @@ object AccessibilityUiMatcher {
             )
         }
 
-        val isSearchIntent = isSearchTargetQuery(normalizedQuery)
-        val scored = scopedCandidates.mapNotNull { cand ->
-            val score = scoreKavyaCandidate(cand, normalizedQuery, isSearchIntent, widthPx, heightPx)
+        val roleFiltered = if (expectedRole != SemanticUiRole.UNKNOWN) {
+            scopedCandidates.filter { cand ->
+                val role = UniversalSemanticClassifier.classify(cand)
+                UniversalSemanticClassifier.isRoleCompatible(role, expectedRole)
+            }
+        } else {
+            scopedCandidates
+        }
+        if (roleFiltered.isEmpty()) {
+            return DirectAccessibilityMatch(
+                status = AccessibilityLookupStatus.NOT_FOUND,
+                reason = "No Accessibility node compatible with semantic role $expectedRole for \"$targetQuery\".",
+            )
+        }
+
+        val isSearchIntent = isSearchTargetQuery(normalizedQuery) ||
+            expectedRole == SemanticUiRole.SEARCH_INPUT ||
+            expectedRole == SemanticUiRole.ADDRESS_INPUT
+        val scored = roleFiltered.mapNotNull { cand ->
+            val role = UniversalSemanticClassifier.classify(cand)
+            var score = scoreKavyaCandidate(cand, normalizedQuery, isSearchIntent, widthPx, heightPx)
+            if (expectedRole != SemanticUiRole.UNKNOWN && role == expectedRole) {
+                score += if (score == 0 && expectedRole.isEditableInputRole) 100 else 25
+            }
             if (score < 85) return@mapNotNull null
-            cand to score
+            Triple(cand, score, role)
         }.sortedWith(
-            compareByDescending<Pair<UiElementSnapshot, Int>> { it.second }
+            compareByDescending<Triple<UiElementSnapshot, Int, SemanticUiRole>> { it.second }
                 .thenBy { it.first.area }
         )
 
@@ -314,7 +340,7 @@ object AccessibilityUiMatcher {
         }
 
         val best = scored.first()
-        val distinctSecond = scored.drop(1).firstOrNull { (other, _) ->
+        val distinctSecond = scored.drop(1).firstOrNull { (other, _, _) ->
             !boundsOverlapSignificantly(best.first, other)
         }
         if (distinctSecond != null && (best.second - distinctSecond.second) <= 15) {
@@ -323,6 +349,7 @@ object AccessibilityUiMatcher {
                 .joinToString(", ") { "\"$it\"" }
             return DirectAccessibilityMatch(
                 status = AccessibilityLookupStatus.AMBIGUOUS,
+                semanticRole = best.third,
                 score = best.second,
                 reason = "Ambiguous Accessibility controls for \"$targetQuery\" ($labels); refused to tap blindly.",
             )
@@ -332,8 +359,74 @@ object AccessibilityUiMatcher {
             status = AccessibilityLookupStatus.UNIQUE_VERIFIED,
             element = best.first,
             matchedIndex = best.first.index,
+            semanticRole = best.third,
             score = best.second,
-            reason = "Unique Accessibility target verified (score=${best.second}, label=${best.first.displayLabel ?: best.first.viewIdResourceName ?: "control"}).",
+            reason = "Unique Accessibility target verified (role=${best.third}, score=${best.second}, label=${best.first.displayLabel ?: best.first.viewIdResourceName ?: "control"}).",
+        )
+    }
+
+    /**
+     * Pure-Kotlin role-scoped editable field selector.
+     * Strictly refuses to pick an unrelated editable field (e.g., rejects MESSAGE_COMPOSER when SEARCH_INPUT/ADDRESS_INPUT is required).
+     */
+    fun findEditableTargetByRole(
+        expectedRole: SemanticUiRole,
+        targetQuery: String?,
+        widthPx: Int,
+        heightPx: Int,
+        activePackage: String?,
+        candidates: List<UiElementSnapshot>,
+    ): DirectAccessibilityMatch {
+        val valid = candidates.filter {
+            it.isEnabled && it.width > 0 && it.height > 0 &&
+                !it.isGiantContainer(widthPx, heightPx) &&
+                (activePackage.isNullOrBlank() || it.packageName == null || it.packageName == activePackage)
+        }
+        val compatible = valid.mapNotNull { cand ->
+            val role = UniversalSemanticClassifier.classify(cand)
+            val eligible = if (expectedRole != SemanticUiRole.UNKNOWN) {
+                UniversalSemanticClassifier.isRoleCompatible(role, expectedRole) &&
+                    (cand.isEditable || role == SemanticUiRole.ADDRESS_INPUT || role == SemanticUiRole.SEARCH_INPUT)
+            } else {
+                cand.isEditable
+            }
+            if (!eligible) return@mapNotNull null
+            var score = if (role == expectedRole) 115 else 85
+            if (cand.isEditable) score += 20
+            if (!targetQuery.isNullOrBlank()) {
+                score += scoreKavyaCandidate(cand, targetQuery.trim().lowercase(Locale.US), expectedRole == SemanticUiRole.SEARCH_INPUT, widthPx, heightPx) / 2
+            }
+            Triple(cand, score, role)
+        }.sortedWith(
+            compareByDescending<Triple<UiElementSnapshot, Int, SemanticUiRole>> { it.second }
+                .thenBy { it.first.area }
+        )
+
+        if (compatible.isEmpty()) {
+            return DirectAccessibilityMatch(
+                status = AccessibilityLookupStatus.NOT_FOUND,
+                reason = "No compatible editable input field found for role $expectedRole.",
+            )
+        }
+        val best = compatible.first()
+        val distinctSecond = compatible.drop(1).firstOrNull { (other, _, _) ->
+            !boundsOverlapSignificantly(best.first, other)
+        }
+        if (distinctSecond != null && (best.second - distinctSecond.second) <= 10) {
+            return DirectAccessibilityMatch(
+                status = AccessibilityLookupStatus.AMBIGUOUS,
+                semanticRole = best.third,
+                score = best.second,
+                reason = "Multiple compatible editable fields matched role $expectedRole; refused to guess.",
+            )
+        }
+        return DirectAccessibilityMatch(
+            status = AccessibilityLookupStatus.UNIQUE_VERIFIED,
+            element = best.first,
+            matchedIndex = best.first.index,
+            semanticRole = best.third,
+            score = best.second,
+            reason = "Verified editable target for role ${best.third}.",
         )
     }
 
@@ -350,6 +443,7 @@ object AccessibilityUiMatcher {
         heightPx: Int,
         activePackage: String?,
         candidates: List<UiElementSnapshot>,
+        expectedRole: SemanticUiRole = SemanticUiRole.UNKNOWN,
     ): DirectAccessibilityMatch {
         if (activePackage.isNullOrBlank() || learnedSelectors.isEmpty()) {
             return DirectAccessibilityMatch(
@@ -376,7 +470,8 @@ object AccessibilityUiMatcher {
         val validCandidates = candidates.filter {
             it.isEnabled && it.width > 0 && it.height > 0 &&
                 !it.isGiantContainer(widthPx, heightPx) &&
-                (it.packageName == null || it.packageName == activePackage)
+                (it.packageName == null || it.packageName == activePackage) &&
+                UniversalSemanticClassifier.isRoleCompatible(UniversalSemanticClassifier.classify(it), expectedRole)
         }
         val staleIds = ArrayList<String>()
 
@@ -396,6 +491,7 @@ object AccessibilityUiMatcher {
                         element = live,
                         matchedIndex = live.index,
                         matchedSelectorId = sel.id,
+                        semanticRole = UniversalSemanticClassifier.classify(live),
                         score = 110,
                         reason = "Revalidated learned UI selector \"${sel.targetQuery}\" on live Accessibility hierarchy.",
                         staleSelectorIds = staleIds,
@@ -415,6 +511,7 @@ object AccessibilityUiMatcher {
                             element = live,
                             matchedIndex = live.index,
                             matchedSelectorId = sel.id,
+                            semanticRole = UniversalSemanticClassifier.classify(live),
                             score = 105,
                             reason = "Revalidated learned UI selector \"${sel.targetQuery}\" (collapsed overlapping wrapper).",
                             staleSelectorIds = staleIds,
@@ -1076,6 +1173,7 @@ class LavaAccessibilityService : AccessibilityService() {
     fun findDirectTargetNode(
         targetQuery: String,
         geometry: DisplayGeometry = PrecisionCoordinateMapper.currentDisplayGeometry(this),
+        expectedRole: SemanticUiRole = SemanticUiRole.UNKNOWN,
     ): ResolvedAccessibilityNodeResult {
         val (activePkg, liveNodes, snapshots) = collectLiveInteractiveSnapshots(geometry)
         if (snapshots.isEmpty()) {
@@ -1085,13 +1183,25 @@ class LavaAccessibilityService : AccessibilityService() {
                 reason = "No interactive Accessibility nodes visible on screen.",
             )
         }
-        val match = AccessibilityUiMatcher.findDirectTargetByQuery(
-            targetQuery = targetQuery,
-            widthPx = geometry.widthPx,
-            heightPx = geometry.heightPx,
-            activePackage = activePkg,
-            candidates = snapshots,
-        )
+        val match = if (expectedRole.isEditableInputRole) {
+            AccessibilityUiMatcher.findEditableTargetByRole(
+                expectedRole = expectedRole,
+                targetQuery = targetQuery,
+                widthPx = geometry.widthPx,
+                heightPx = geometry.heightPx,
+                activePackage = activePkg,
+                candidates = snapshots,
+            )
+        } else {
+            AccessibilityUiMatcher.findDirectTargetByQuery(
+                targetQuery = targetQuery,
+                widthPx = geometry.widthPx,
+                heightPx = geometry.heightPx,
+                activePackage = activePkg,
+                candidates = snapshots,
+                expectedRole = expectedRole,
+            )
+        }
         return toResolvedNodeResult(match, activePkg, liveNodes, snapshots, geometry)
     }
 
@@ -1103,6 +1213,7 @@ class LavaAccessibilityService : AccessibilityService() {
         screenContext: String?,
         learnedSelectors: List<LearnedUiSelector>,
         geometry: DisplayGeometry = PrecisionCoordinateMapper.currentDisplayGeometry(this),
+        expectedRole: SemanticUiRole = SemanticUiRole.UNKNOWN,
     ): ResolvedAccessibilityNodeResult {
         val (activePkg, liveNodes, snapshots) = collectLiveInteractiveSnapshots(geometry)
         if (snapshots.isEmpty()) {
@@ -1120,6 +1231,7 @@ class LavaAccessibilityService : AccessibilityService() {
             heightPx = geometry.heightPx,
             activePackage = activePkg,
             candidates = snapshots,
+            expectedRole = expectedRole,
         )
         return toResolvedNodeResult(match, activePkg, liveNodes, snapshots, geometry)
     }
@@ -1157,6 +1269,7 @@ class LavaAccessibilityService : AccessibilityService() {
             return ResolvedAccessibilityNodeResult(
                 status = match.status,
                 packageName = activePkg,
+                semanticRole = match.semanticRole,
                 matchedSelectorId = match.matchedSelectorId,
                 staleSelectorIds = match.staleSelectorIds,
                 score = match.score,
@@ -1169,6 +1282,11 @@ class LavaAccessibilityService : AccessibilityService() {
             geometry.widthPx,
             geometry.heightPx,
         )
+        val computedRole = if (match.semanticRole != SemanticUiRole.UNKNOWN) {
+            match.semanticRole
+        } else {
+            UniversalSemanticClassifier.classify(snap)
+        }
         return ResolvedAccessibilityNodeResult(
             status = AccessibilityLookupStatus.UNIQUE_VERIFIED,
             pixelX = cx,
@@ -1179,6 +1297,7 @@ class LavaAccessibilityService : AccessibilityService() {
             className = snap.className,
             packageName = snap.packageName ?: activePkg,
             hintText = snap.hintText,
+            semanticRole = computedRole,
             isSearchControl = AccessibilityUiMatcher.isSearchElement(snap),
             canPerformNativeClick = snap.canNativeClick && node != null,
             canPerformNativeLongClick = snap.canNativeLongClick && node != null,
@@ -1305,8 +1424,11 @@ class LavaAccessibilityService : AccessibilityService() {
         return dispatchAndAwait(GestureDescription.Builder().addStroke(stroke).build())
     }
 
-    fun performTypeIntoFocusedField(text: String): Boolean {
-        val focusedNode = findInputTargetNode() ?: return false
+    fun performTypeIntoFocusedField(
+        text: String,
+        expectedRole: SemanticUiRole = SemanticUiRole.UNKNOWN,
+    ): Boolean {
+        val focusedNode = findInputTargetNode(expectedRole) ?: return false
         if (!focusedNode.isFocused) {
             focusedNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
         }
@@ -1314,6 +1436,97 @@ class LavaAccessibilityService : AccessibilityService() {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
         return focusedNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+    }
+
+    /**
+     * Phase 9 — Safe role-scoped typing strictly separated from SUBMIT.
+     * Focuses the validated target node (or clicks its coordinates if it is a collapsed search/address bar),
+     * re-validates that the focused node is editable and role-compatible, and sets text without submitting.
+     */
+    suspend fun performSafeTypeIntoTarget(
+        text: String,
+        expectedRole: SemanticUiRole,
+        targetNode: AccessibilityNodeInfo?,
+        targetX: Int,
+        targetY: Int,
+    ): Boolean {
+        if (targetNode != null && targetNode.isVisibleToUser && targetNode.isEnabled) {
+            if (!targetNode.isFocused) {
+                if (!performNativeClick(targetNode) && targetX >= 0 && targetY >= 0) {
+                    performTap(targetX.toFloat(), targetY.toFloat(), 65L)
+                }
+                targetNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                delay(180L)
+            }
+            if (targetNode.isEditable && isNodeRoleCompatible(targetNode, expectedRole)) {
+                val args = Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+                }
+                if (targetNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+                    return true
+                }
+            }
+        } else if (targetX >= 0 && targetY >= 0) {
+            performTap(targetX.toFloat(), targetY.toFloat(), 65L)
+            delay(220L)
+        }
+
+        // After focusing a collapsed search/address bar, check the newly focused input node strictly by role.
+        val focused = findInputTargetNode(expectedRole) ?: return false
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        }
+        return focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+    }
+
+    /**
+     * Phase 9 — Strictly separate SUBMIT action (IME enter or validated submit button).
+     */
+    suspend fun performSubmitAction(
+        targetNode: AccessibilityNodeInfo? = null,
+        geometry: DisplayGeometry = PrecisionCoordinateMapper.currentDisplayGeometry(this),
+    ): Boolean {
+        val candidate = targetNode ?: findInputTargetNode(SemanticUiRole.UNKNOWN)
+        if (candidate != null && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            try {
+                if (candidate.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)) {
+                    return true
+                }
+            } catch (_: Exception) {
+            }
+        }
+        // Fallback: click a visible Search / Go / Submit button if present in current window.
+        val submitMatch = findDirectTargetNode("search", geometry, expectedRole = SemanticUiRole.BUTTON)
+        if (submitMatch.status == AccessibilityLookupStatus.UNIQUE_VERIFIED) {
+            if (performNativeClick(submitMatch.matchedNode)) return true
+            if (submitMatch.pixelX >= 0 && submitMatch.pixelY >= 0) {
+                return performTap(submitMatch.pixelX.toFloat(), submitMatch.pixelY.toFloat(), 65L)
+            }
+        }
+        return false
+    }
+
+    /**
+     * Phase 10 — Reads the current visible text of the focused input field for post-action verification.
+     */
+    fun readFocusedInputText(): String? {
+        val focused = findInputTargetNode(SemanticUiRole.UNKNOWN) ?: return null
+        return focused.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    /**
+     * Phase 10 — Verifies whether [expectedText] is visibly present in the focused input or live screen hierarchy.
+     */
+    fun verifyTextVisibleOnScreen(
+        expectedText: String,
+        geometry: DisplayGeometry = PrecisionCoordinateMapper.currentDisplayGeometry(this),
+    ): Boolean {
+        val needle = expectedText.trim().lowercase(Locale.US)
+        if (needle.isEmpty()) return false
+        val focusedText = readFocusedInputText()?.lowercase(Locale.US)
+        if (focusedText != null && focusedText.contains(needle)) return true
+        val snap = captureScreenStateSnapshot(geometry) ?: return false
+        return snap.textPositions.keys.any { it.lowercase(Locale.US).contains(needle) }
     }
 
     fun performSystemBack(): Boolean = performGlobalAction(GLOBAL_ACTION_BACK)
@@ -1510,32 +1723,52 @@ class LavaAccessibilityService : AccessibilityService() {
         return best
     }
 
-    private fun findInputTargetNode(): AccessibilityNodeInfo? {
-        try {
-            rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.let { return it }
-        } catch (_: Exception) {
+    private fun findInputTargetNode(expectedRole: SemanticUiRole = SemanticUiRole.UNKNOWN): AccessibilityNodeInfo? {
+        val focusedCandidates = buildList {
+            try {
+                rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.let { add(it) }
+            } catch (_: Exception) {
+            }
+            try {
+                findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.let { if (it !in this) add(it) }
+            } catch (_: Exception) {
+            }
         }
-        try {
-            findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.let { return it }
-        } catch (_: Exception) {
+        // Strictly require a genuinely focused, visible, enabled, editable node matching expectedRole.
+        // NEVER fall back blindly to an arbitrary first EditText on screen.
+        return focusedCandidates.firstOrNull { node ->
+            node.isVisibleToUser &&
+                node.isEnabled &&
+                node.isEditable &&
+                isNodeRoleCompatible(node, expectedRole)
         }
-        for (root in collectActiveRoots()) {
-            findFirstEditableNode(root, depth = 0)?.let { return it }
-        }
-        return null
     }
 
-    private fun findFirstEditableNode(node: AccessibilityNodeInfo, depth: Int): AccessibilityNodeInfo? {
-        if (depth > 20) return null
-        if (node.isVisibleToUser && node.isEnabled && node.isEditable) {
-            return node
-        }
-        for (i in 0 until node.childCount) {
-            val child = node.getChild(i) ?: continue
-            val match = findFirstEditableNode(child, depth + 1)
-            if (match != null) return match
-        }
-        return null
+    private fun isNodeRoleCompatible(node: AccessibilityNodeInfo, expectedRole: SemanticUiRole): Boolean {
+        if (expectedRole == SemanticUiRole.UNKNOWN) return true
+        val bounds = Rect()
+        node.getBoundsInScreen(bounds)
+        val snap = UiElementSnapshot(
+            index = 0,
+            left = bounds.left,
+            top = bounds.top,
+            right = bounds.right,
+            bottom = bounds.bottom,
+            text = node.text?.toString(),
+            contentDescription = node.contentDescription?.toString(),
+            hintText = node.hintText?.toString(),
+            viewIdResourceName = node.viewIdResourceName,
+            className = node.className?.toString(),
+            packageName = node.packageName?.toString(),
+            isClickable = node.isClickable,
+            isEnabled = node.isEnabled,
+            isEditable = node.isEditable,
+            isCheckable = node.isCheckable,
+            isFocusable = node.isFocusable,
+            isScrollable = node.isScrollable,
+        )
+        val actualRole = UniversalSemanticClassifier.classify(snap)
+        return UniversalSemanticClassifier.isRoleCompatible(actualRole, expectedRole)
     }
 
     private fun collectInteractiveNodes(

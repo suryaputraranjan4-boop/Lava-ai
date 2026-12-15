@@ -4,11 +4,32 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Rect
+import android.net.Uri
 import android.util.Log
 import android.view.accessibility.AccessibilityNodeInfo
 import com.example.connectors.GoogleWorkspaceConnector
 import com.example.data.LavaMemoryStore
 import com.example.data.LearnedUiSelector
+import com.example.execution.ActionRequest
+import com.example.execution.ActionResult
+import com.example.execution.DirectRouteContext
+import com.example.execution.DirectRouteDecision
+import com.example.execution.DirectRouteKind
+import com.example.execution.DirectStepExecutor
+import com.example.execution.ExecutionGoal
+import com.example.execution.ExecutionMemoryRecorder
+import com.example.execution.ExecutionMethod
+import com.example.execution.ExecutionProgressSnapshot
+import com.example.execution.GoalConfirmationHandler
+import com.example.execution.ScreenTarget
+import com.example.execution.ScreenTargetRecognizer
+import com.example.execution.SemanticUiRole
+import com.example.execution.StepVerificationEngine
+import com.example.execution.UiStepActionExecutor
+import com.example.execution.UniversalActionType
+import com.example.execution.UniversalExecutionCoordinator
+import com.example.execution.VerificationResult
+import com.example.execution.VerificationStatus
 import com.example.files.LavaFileManager
 import com.example.model.CommandExecutionResult
 import com.example.model.CommandExecutionStatus
@@ -361,21 +382,26 @@ class DeviceCommandExecutor(
             is LavaCommand.TypeText -> {
                 if (accessibility != null) {
                     val beforeSnap = accessibility.captureScreenStateSnapshot(geometry)
-                    val ok = accessibility.performTypeIntoFocusedField(command.text)
-                    if (ok && beforeSnap != null && !beforeSnap.activePackage.isNullOrBlank()) {
+                    val expectedRole = SemanticUiRole.fromString(command.expectedRole)
+                    val ok = accessibility.performTypeIntoFocusedField(command.text, expectedRole)
+                    if (ok) {
+                        delay(120L)
+                    }
+                    val verified = ok && accessibility.verifyTextVisibleOnScreen(command.text, geometry)
+                    if (verified && beforeSnap != null && !beforeSnap.activePackage.isNullOrBlank()) {
                         saveSkillQuietly(
                             appPackage = beforeSnap.activePackage,
                             screenContext = beforeSnap.screenContext,
-                            summary = "Typed text into active input field",
+                            summary = "Typed text into validated ${expectedRole.name} input field",
                         )
                     }
                     CommandExecutionResult(
                         commandName = command.commandName,
-                        status = if (ok) CommandExecutionStatus.EXECUTED else CommandExecutionStatus.FAILED,
-                        message = if (ok) {
-                            "Entered text (\"${command.text.take(40)}\") into the focused field."
-                        } else {
-                            "No editable text field is currently focused on screen."
+                        status = if (verified) CommandExecutionStatus.EXECUTED else CommandExecutionStatus.FAILED,
+                        message = when {
+                            verified -> "Entered and verified text (\"${command.text.take(40)}\") in the focused field."
+                            ok -> "Dispatched text entry but could not verify text appeared in the target field."
+                            else -> "No compatible editable text field is currently focused on screen."
                         },
                     )
                 } else {
@@ -1853,6 +1879,828 @@ class DeviceCommandExecutor(
             scaledCoordinatesLabel = scaledLabel,
             requiresPrivilegedMechanism = true,
             targetOverlay = overlay,
+        )
+    }
+
+    /**
+     * Launches an ACTION_VIEW URL or deep link strictly scoped to [targetPackage] when specified
+     * (never silently switching to an unrelated app) and verifies the resulting Android foreground state.
+     */
+    suspend fun executeOpenUrlDirect(
+        url: String,
+        targetPackage: String?,
+        accessibility: LavaAccessibilityService?,
+        geometry: DisplayGeometry,
+    ): Pair<ActionResult, VerificationResult> {
+        val beforeSnap = accessibility?.captureScreenStateSnapshot(geometry)
+        val uri = runCatching { Uri.parse(url) }.getOrNull()
+            ?: return ActionResult(
+                dispatched = false,
+                executionMethod = ExecutionMethod.DIRECT,
+                actionType = UniversalActionType.OPEN_URL,
+                detail = "Invalid URI: $url",
+                errorReason = "Malformed URI",
+            ) to VerificationResult(VerificationStatus.FAILED, "Malformed URI: $url")
+
+        val viewIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (!targetPackage.isNullOrBlank()) {
+                setPackage(targetPackage)
+            }
+        }
+        val canResolve = viewIntent.resolveActivity(context.packageManager) != null
+        if (!canResolve) {
+            return ActionResult(
+                dispatched = false,
+                executionMethod = ExecutionMethod.DIRECT,
+                actionType = UniversalActionType.OPEN_URL,
+                detail = "No handler resolved for $url${targetPackage?.let { " in $it" }.orEmpty()}.",
+                errorReason = "Unresolved ACTION_VIEW intent",
+                targetPackage = targetPackage,
+            ) to VerificationResult(
+                status = VerificationStatus.FAILED,
+                summary = "Requested app/handler could not resolve $url.",
+            )
+        }
+
+        return try {
+            context.startActivity(viewIntent)
+            val verification = verifyForegroundOrScreenChange(
+                expectedPackage = targetPackage,
+                beforeSnap = beforeSnap,
+                accessibility = accessibility,
+                geometry = geometry,
+                timeoutMs = 1800L,
+            )
+            ActionResult(
+                dispatched = true,
+                executionMethod = ExecutionMethod.DIRECT,
+                actionType = UniversalActionType.OPEN_URL,
+                detail = "Launched $url${targetPackage?.let { " in $it" }.orEmpty()}.",
+                targetPackage = targetPackage,
+            ) to verification
+        } catch (e: Exception) {
+            ActionResult(
+                dispatched = false,
+                executionMethod = ExecutionMethod.DIRECT,
+                actionType = UniversalActionType.OPEN_URL,
+                detail = "Failed launching $url: ${e.localizedMessage ?: "unknown"}",
+                errorReason = e.localizedMessage ?: "startActivity failed",
+                targetPackage = targetPackage,
+            ) to VerificationResult(
+                status = VerificationStatus.FAILED,
+                summary = "Failed launching $url: ${e.localizedMessage ?: "unknown"}",
+            )
+        }
+    }
+
+    private suspend fun verifyForegroundOrScreenChange(
+        expectedPackage: String?,
+        beforeSnap: ScreenUiSnapshot?,
+        accessibility: LavaAccessibilityService?,
+        geometry: DisplayGeometry,
+        timeoutMs: Long = 1600L,
+    ): VerificationResult {
+        if (accessibility == null) {
+            return VerificationResult(
+                status = VerificationStatus.UNKNOWN,
+                summary = "Intent dispatched; enable Accessibility Service to verify foreground screen state.",
+            )
+        }
+        val deadline = System.currentTimeMillis() + timeoutMs
+        var lastPkg: String? = null
+        while (System.currentTimeMillis() < deadline) {
+            delay(180L)
+            val current = accessibility.captureScreenStateSnapshot(geometry)
+            lastPkg = current?.activePackage
+            if (!expectedPackage.isNullOrBlank()) {
+                if (lastPkg == expectedPackage) {
+                    val changed = beforeSnap == null || beforeSnap.activePackage != lastPkg || beforeSnap.digest != current.digest
+                    if (changed) {
+                        return VerificationResult(
+                            status = VerificationStatus.VERIFIED,
+                            summary = "Verified foreground app $expectedPackage updated.",
+                            observedPackage = lastPkg,
+                        )
+                    }
+                }
+            } else if (current != null && (beforeSnap == null || current.activePackage != beforeSnap.activePackage || current.digest != beforeSnap.digest)) {
+                return VerificationResult(
+                    status = VerificationStatus.VERIFIED,
+                    summary = "Verified foreground screen changed (${current.activePackage ?: "active window"}).",
+                    observedPackage = current.activePackage,
+                )
+            }
+        }
+        return if (!expectedPackage.isNullOrBlank() && lastPkg == expectedPackage) {
+            VerificationResult(
+                status = VerificationStatus.VERIFIED,
+                summary = "Verified foreground package is $expectedPackage.",
+                observedPackage = lastPkg,
+            )
+        } else {
+            VerificationResult(
+                status = VerificationStatus.FAILED,
+                summary = "Foreground state did not match expected ${expectedPackage ?: "updated screen"} (observed: ${lastPkg ?: "none"}).",
+                observedPackage = lastPkg,
+            )
+        }
+    }
+
+    /**
+     * Creates a [UniversalExecutionCoordinator] backed by LAVA's existing single services
+     * (PackageManager, Accessibility, Persistent UI Memory, OpenCV, Gemini 3.8/3.1 Pro fallback,
+     * CommunicationWorkflowController, NotificationListener, and GoogleWorkspaceConnector).
+     */
+    fun createUniversalExecutionCoordinator(
+        knownAppsProvider: () -> List<InstalledAppInfo>,
+        connectedServicesProvider: () -> Set<String>,
+        hasContactsPermissionProvider: () -> Boolean,
+        confirmationHandler: GoalConfirmationHandler,
+    ): UniversalExecutionCoordinator {
+        val liveNodeByTargetStamp = mutableMapOf<Long, AccessibilityNodeInfo>()
+        var preActionSnapshot: ScreenUiSnapshot? = null
+
+        val contextProvider: suspend () -> DirectRouteContext = {
+            val geometry = PrecisionCoordinateMapper.currentDisplayGeometry(context)
+            val activePkg = LavaAccessibilityService.activeService
+                ?.captureScreenStateSnapshot(geometry)
+                ?.activePackage
+            val hasNotifReply = LavaNotificationListenerService.activeOrNull()
+                ?.refreshSnapshot()
+                ?.any { it.canReply } == true
+            DirectRouteContext(
+                installedApps = knownAppsProvider(),
+                activeForegroundPackage = activePkg,
+                hasNotificationReplyForRecipient = hasNotifReply,
+                hasContactsPermission = hasContactsPermissionProvider(),
+                connectedGoogleServices = connectedServicesProvider(),
+            )
+        }
+
+        val directExecutor = object : DirectStepExecutor {
+            override suspend fun executeDirect(
+                goal: ExecutionGoal,
+                decision: DirectRouteDecision,
+            ): Pair<ActionResult, VerificationResult> {
+                val geometry = PrecisionCoordinateMapper.currentDisplayGeometry(context)
+                val accessibility = LavaAccessibilityService.activeService
+                val knownApps = knownAppsProvider()
+                val beforeSnap = accessibility?.captureScreenStateSnapshot(geometry)
+
+                return when (decision.routeKind) {
+                    DirectRouteKind.ANDROID_APP_LAUNCH_INTENT -> {
+                        val pkg = decision.targetPackage ?: goal.targetAppPackage ?: goal.targetAppQuery.orEmpty()
+                        val openRes = executeOpenApp(LavaCommand.OpenApp(pkg, goal.targetAppQuery), knownApps)
+                        if (openRes.status != CommandExecutionStatus.EXECUTED) {
+                            ActionResult(
+                                dispatched = false,
+                                executionMethod = ExecutionMethod.DIRECT,
+                                actionType = UniversalActionType.OPEN_APP,
+                                detail = openRes.message,
+                                errorReason = openRes.message,
+                                targetPackage = pkg,
+                            ) to VerificationResult(VerificationStatus.FAILED, openRes.message)
+                        } else {
+                            val verification = verifyForegroundOrScreenChange(
+                                expectedPackage = pkg,
+                                beforeSnap = beforeSnap,
+                                accessibility = accessibility,
+                                geometry = geometry,
+                                timeoutMs = 1800L,
+                            )
+                            ActionResult(
+                                dispatched = true,
+                                executionMethod = ExecutionMethod.DIRECT,
+                                actionType = UniversalActionType.OPEN_APP,
+                                detail = openRes.message,
+                                targetPackage = pkg,
+                            ) to verification
+                        }
+                    }
+
+                    DirectRouteKind.ACTION_VIEW_URL, DirectRouteKind.ACTION_VIEW_SEARCH_URL -> {
+                        val uri = decision.uriString.orEmpty()
+                        executeOpenUrlDirect(uri, decision.targetPackage, accessibility, geometry)
+                    }
+
+                    DirectRouteKind.NOTIFICATION_PANEL_GLOBAL_ACTION -> {
+                        val panelAction = goal.inputText ?: if (goal.actionType == UniversalActionType.QUICK_SETTINGS) {
+                            "open_quick_settings"
+                        } else {
+                            "open"
+                        }
+                        val res = executeNotificationPanelCommand(LavaCommand.NotificationPanel(panelAction), accessibility)
+                        val ok = res.status == CommandExecutionStatus.EXECUTED
+                        ActionResult(
+                            dispatched = ok,
+                            executionMethod = ExecutionMethod.DIRECT,
+                            actionType = goal.actionType,
+                            detail = res.message,
+                            errorReason = if (ok) null else res.message,
+                        ) to VerificationResult(
+                            status = if (ok) VerificationStatus.VERIFIED else VerificationStatus.FAILED,
+                            summary = res.message,
+                        )
+                    }
+
+                    DirectRouteKind.COMMUNICATION_WORKFLOW -> {
+                        val comm = communicationController
+                        if (comm == null) {
+                            ActionResult(
+                                dispatched = false,
+                                executionMethod = ExecutionMethod.DIRECT,
+                                actionType = UniversalActionType.OPEN_DEEP_LINK,
+                                detail = "Communication controller unavailable.",
+                                errorReason = "Unavailable",
+                            ) to VerificationResult(VerificationStatus.FAILED, "Communication controller unavailable.")
+                        } else {
+                            val appLow = goal.targetAppQuery.orEmpty().lowercase(Locale.US)
+                            val commRes = if (appLow.contains("sms") || appLow.contains("message")) {
+                                comm.prepareSmsMessage(goal.recipient.orEmpty(), goal.inputText.orEmpty())
+                            } else {
+                                comm.prepareWhatsAppMessage(goal.recipient.orEmpty(), goal.inputText.orEmpty())
+                            }
+                            val verification = if (!commRes.success) {
+                                VerificationResult(VerificationStatus.FAILED, commRes.message)
+                            } else {
+                                verifyForegroundOrScreenChange(
+                                    expectedPackage = decision.targetPackage,
+                                    beforeSnap = beforeSnap,
+                                    accessibility = accessibility,
+                                    geometry = geometry,
+                                    timeoutMs = 1800L,
+                                )
+                            }
+                            ActionResult(
+                                dispatched = commRes.success,
+                                executionMethod = ExecutionMethod.DIRECT,
+                                actionType = UniversalActionType.OPEN_DEEP_LINK,
+                                detail = commRes.message,
+                                errorReason = if (commRes.success) null else commRes.message,
+                                targetPackage = decision.targetPackage,
+                            ) to verification
+                        }
+                    }
+
+                    DirectRouteKind.NOTIFICATION_REMOTE_INPUT -> {
+                        val listener = LavaNotificationListenerService.activeOrNull()
+                        val (ok, detail) = listener?.sendQuickReply(null, goal.recipient, goal.inputText.orEmpty())
+                            ?: (false to "Notification Listener unavailable.")
+                        ActionResult(
+                            dispatched = ok,
+                            executionMethod = ExecutionMethod.DIRECT,
+                            actionType = goal.actionType,
+                            detail = detail,
+                            errorReason = if (ok) null else detail,
+                        ) to VerificationResult(
+                            status = if (ok) VerificationStatus.VERIFIED else VerificationStatus.FAILED,
+                            summary = detail,
+                        )
+                    }
+
+                    else -> ActionResult(
+                        dispatched = false,
+                        executionMethod = ExecutionMethod.NONE,
+                        actionType = goal.actionType,
+                        detail = "Direct route ${decision.routeKind} unsupported.",
+                        errorReason = "Unsupported",
+                    ) to VerificationResult(VerificationStatus.FAILED, "Direct route unsupported.")
+                }
+            }
+        }
+
+        val recognizer = object : ScreenTargetRecognizer {
+            override suspend fun recognizeTarget(goal: ExecutionGoal, attempt: Int): ScreenTarget? {
+                val geometry = PrecisionCoordinateMapper.currentDisplayGeometry(context)
+                val accessibility = LavaAccessibilityService.activeService
+                val query = goal.targetElementQuery ?: goal.targetAppQuery ?: goal.description
+                val beforeSnap = accessibility?.captureScreenStateSnapshot(geometry)
+                val activePkg = beforeSnap?.activePackage.orEmpty()
+                val screenContext = beforeSnap?.screenContext
+                val digest = beforeSnap?.digest ?: 0
+                var matchedLiveNode: AccessibilityNodeInfo? = null
+                var lazyObs: KavyaObservedScreen? = null
+
+                suspend fun ensureObs(): KavyaObservedScreen {
+                    lazyObs?.let { return it }
+                    return kavyaVisionEngine.observeFreshScreen(geometry, accessibility, requireFreshFrame = true)
+                        .also { lazyObs = it }
+                }
+
+                val outcome = HierarchicalTargetRecognizer.resolve(
+                    tryLevel1Accessibility = {
+                        if (accessibility == null) return@resolve null
+                        val l1 = accessibility.findDirectTargetNode(query, geometry, expectedRole = goal.targetRole)
+                        when (l1.status) {
+                            AccessibilityLookupStatus.UNIQUE_VERIFIED -> {
+                                matchedLiveNode = l1.matchedNode
+                                HierarchicalRecognitionOutcome(
+                                    verified = true,
+                                    resolvedLevel = RecognitionLevel.LEVEL_1_ACCESSIBILITY,
+                                    pixelX = l1.pixelX,
+                                    pixelY = l1.pixelY,
+                                    bounds = l1.bounds,
+                                    matchedLabel = l1.matchedNodeLabel,
+                                    viewIdResourceName = l1.viewIdResourceName,
+                                    className = l1.className,
+                                    hintText = l1.hintText,
+                                    semanticRole = l1.semanticRole,
+                                    isSearchControl = l1.isSearchControl,
+                                    canPerformNativeClick = l1.canPerformNativeClick,
+                                    confidence = (l1.score / 150f).coerceIn(0.75f, 1.0f),
+                                    reason = l1.reason,
+                                )
+                            }
+                            AccessibilityLookupStatus.AMBIGUOUS -> HierarchicalRecognitionOutcome(
+                                verified = false,
+                                resolvedLevel = RecognitionLevel.NONE,
+                                isAmbiguous = true,
+                                semanticRole = l1.semanticRole,
+                                reason = l1.reason,
+                            )
+                            AccessibilityLookupStatus.NOT_FOUND -> HierarchicalRecognitionOutcome(
+                                verified = false,
+                                resolvedLevel = RecognitionLevel.NONE,
+                                reason = l1.reason,
+                            )
+                        }
+                    },
+                    tryLevel2UiMemory = {
+                        if (accessibility == null || memoryStore == null || activePkg.isBlank()) return@resolve null
+                        val ranked = withContext(Dispatchers.IO) {
+                            runCatching {
+                                memoryStore.findRankedSelectorsForTarget(
+                                    appPackage = activePkg,
+                                    targetQuery = query,
+                                    screenContext = screenContext,
+                                    isSearchIntent = goal.targetRole == SemanticUiRole.SEARCH_INPUT || AccessibilityUiMatcher.isSearchTargetQuery(query),
+                                    includeStale = false,
+                                )
+                            }.getOrDefault(emptyList())
+                        }
+                        if (ranked.isEmpty()) return@resolve null
+                        val l2 = accessibility.revalidateLearnedSelectorsLive(
+                            targetQuery = query,
+                            screenContext = screenContext,
+                            learnedSelectors = ranked,
+                            geometry = geometry,
+                            expectedRole = goal.targetRole,
+                        )
+                        when (l2.status) {
+                            AccessibilityLookupStatus.UNIQUE_VERIFIED -> {
+                                matchedLiveNode = l2.matchedNode
+                                HierarchicalRecognitionOutcome(
+                                    verified = true,
+                                    resolvedLevel = RecognitionLevel.LEVEL_2_UI_MEMORY,
+                                    pixelX = l2.pixelX,
+                                    pixelY = l2.pixelY,
+                                    bounds = l2.bounds,
+                                    matchedLabel = l2.matchedNodeLabel,
+                                    viewIdResourceName = l2.viewIdResourceName,
+                                    className = l2.className,
+                                    hintText = l2.hintText,
+                                    semanticRole = l2.semanticRole,
+                                    isSearchControl = l2.isSearchControl,
+                                    canPerformNativeClick = l2.canPerformNativeClick,
+                                    matchedSelectorId = l2.matchedSelectorId,
+                                    staleSelectorIds = l2.staleSelectorIds,
+                                    confidence = 0.94f,
+                                    reason = l2.reason,
+                                )
+                            }
+                            AccessibilityLookupStatus.AMBIGUOUS -> HierarchicalRecognitionOutcome(
+                                verified = false,
+                                resolvedLevel = RecognitionLevel.NONE,
+                                isAmbiguous = true,
+                                matchedSelectorId = l2.matchedSelectorId,
+                                staleSelectorIds = l2.staleSelectorIds,
+                                reason = l2.reason,
+                            )
+                            AccessibilityLookupStatus.NOT_FOUND -> HierarchicalRecognitionOutcome(
+                                verified = false,
+                                resolvedLevel = RecognitionLevel.NONE,
+                                staleSelectorIds = l2.staleSelectorIds,
+                                reason = l2.reason,
+                            )
+                        }
+                    },
+                    tryLevel3LocalOpenCv = {
+                        if (memoryStore == null || activePkg.isBlank()) return@resolve null
+                        val visualCandidates = withContext(Dispatchers.IO) {
+                            runCatching {
+                                memoryStore.findRankedSelectorsForTarget(
+                                    appPackage = activePkg,
+                                    targetQuery = query,
+                                    screenContext = screenContext,
+                                    isSearchIntent = goal.targetRole == SemanticUiRole.SEARCH_INPUT,
+                                    includeStale = true,
+                                ).filter { !it.visualRefFileId.isNullOrBlank() }
+                            }.getOrDefault(emptyList())
+                        }.take(3)
+                        if (visualCandidates.isEmpty()) return@resolve null
+                        val obs = ensureObs()
+                        val frame = obs.frame ?: return@resolve null
+                        for (sel in visualCandidates) {
+                            val refFile = memoryStore.getVisualReferenceFile(sel.visualRefFileId) ?: continue
+                            val match = withContext(Dispatchers.Default) {
+                                OpenCvUiMatcher.matchLearnedVisualTarget(
+                                    screenBitmap = frame.bitmap,
+                                    referenceFile = refFile,
+                                    selector = sel,
+                                    foregroundPackage = obs.foregroundPackage.ifBlank { activePkg },
+                                    geometry = geometry,
+                                )
+                            }
+                            if (match.isAmbiguous) {
+                                return@resolve HierarchicalRecognitionOutcome(
+                                    verified = false,
+                                    resolvedLevel = RecognitionLevel.NONE,
+                                    isAmbiguous = true,
+                                    matchedSelectorId = sel.id,
+                                    reason = match.reason,
+                                )
+                            }
+                            if (match.verified && match.bounds != null) {
+                                return@resolve HierarchicalRecognitionOutcome(
+                                    verified = true,
+                                    resolvedLevel = RecognitionLevel.LEVEL_3_LOCAL_OPENCV,
+                                    pixelX = match.centerX,
+                                    pixelY = match.centerY,
+                                    bounds = match.bounds,
+                                    matchedLabel = sel.label ?: sel.targetQuery,
+                                    viewIdResourceName = sel.viewIdResourceName,
+                                    className = sel.className,
+                                    semanticRole = goal.targetRole,
+                                    matchedSelectorId = sel.id,
+                                    confidence = match.confidence,
+                                    reason = match.reason,
+                                )
+                            }
+                        }
+                        null
+                    },
+                    tryLevel4GeminiFallback = { localFailureContext ->
+                        val obs = ensureObs()
+                        if (obs.frame == null) {
+                            return@resolve HierarchicalRecognitionOutcome(
+                                verified = false,
+                                resolvedLevel = RecognitionLevel.NONE,
+                                reason = "Screen frame unavailable for visual fallback.",
+                            )
+                        }
+                        val (understanding, action) = kavyaVisionEngine.analyzeFreshScreenForGoal(
+                            observation = obs,
+                            userGoal = "${goal.description} (expected role: ${goal.targetRole})",
+                            localFailureContext = localFailureContext,
+                        )
+                        val normPt = action?.resolveNormalizedPoint()
+                        if (action == null || !understanding.targetFound || normPt == null) {
+                            HierarchicalRecognitionOutcome(
+                                verified = false,
+                                resolvedLevel = RecognitionLevel.NONE,
+                                reason = understanding.description,
+                            )
+                        } else {
+                            val scaled = PrecisionCoordinateMapper.mapNormalizedPoint(normPt.x, normPt.y, geometry)
+                            if (scaled == null) {
+                                HierarchicalRecognitionOutcome(
+                                    verified = false,
+                                    resolvedLevel = RecognitionLevel.NONE,
+                                    reason = "Visual fallback returned out-of-range coordinates.",
+                                )
+                            } else {
+                                HierarchicalRecognitionOutcome(
+                                    verified = true,
+                                    resolvedLevel = RecognitionLevel.LEVEL_4_GEMINI_FALLBACK,
+                                    pixelX = scaled.pixelX,
+                                    pixelY = scaled.pixelY,
+                                    matchedLabel = action.target,
+                                    semanticRole = action.semanticRole,
+                                    confidence = action.confidence,
+                                    reason = understanding.description,
+                                    geminiAction = action,
+                                )
+                            }
+                        }
+                    },
+                )
+
+                val stamp = System.currentTimeMillis()
+                liveNodeByTargetStamp.clear()
+                if (matchedLiveNode != null) {
+                    liveNodeByTargetStamp[stamp] = matchedLiveNode!!
+                }
+
+                if (outcome.isAmbiguous) {
+                    return ScreenTarget(
+                        semanticRole = outcome.semanticRole,
+                        textOrLabel = outcome.matchedLabel,
+                        packageContext = activePkg,
+                        recognitionMethod = outcome.resolvedLevel,
+                        confidence = outcome.confidence,
+                        isValidated = false,
+                        isAmbiguous = true,
+                        capturedAtMs = stamp,
+                        screenDigest = digest,
+                        reason = outcome.reason,
+                    )
+                }
+
+                if (!outcome.verified) return null
+
+                return ScreenTarget(
+                    semanticRole = outcome.semanticRole,
+                    textOrLabel = outcome.matchedLabel,
+                    resourceId = outcome.viewIdResourceName,
+                    packageContext = activePkg,
+                    bounds = outcome.bounds,
+                    pixelX = outcome.pixelX,
+                    pixelY = outcome.pixelY,
+                    recognitionMethod = outcome.resolvedLevel,
+                    confidence = outcome.confidence,
+                    isValidated = true,
+                    isAmbiguous = false,
+                    capturedAtMs = stamp,
+                    screenDigest = digest,
+                    canPerformNativeClick = outcome.canPerformNativeClick,
+                    matchedSelectorId = outcome.matchedSelectorId,
+                    reason = outcome.reason,
+                )
+            }
+        }
+
+        val uiExecutor = object : UiStepActionExecutor {
+            override suspend fun executeUiAction(request: ActionRequest, goal: ExecutionGoal): ActionResult {
+                val geometry = PrecisionCoordinateMapper.currentDisplayGeometry(context)
+                val accessibility = LavaAccessibilityService.activeService
+                    ?: return ActionResult(
+                        dispatched = false,
+                        executionMethod = ExecutionMethod.UI_AUTOMATION,
+                        actionType = request.actionType,
+                        detail = "Enable LAVA Accessibility Service for UI automation.",
+                        requiresManualStep = true,
+                        errorReason = "Accessibility inactive",
+                    )
+
+                preActionSnapshot = accessibility.captureScreenStateSnapshot(geometry)
+                val liveNode = request.target?.let { liveNodeByTargetStamp[it.capturedAtMs] }
+
+                return when (request.actionType) {
+                    UniversalActionType.CLICK, UniversalActionType.SELECT_ITEM -> {
+                        val t = request.target ?: return ActionResult(
+                            dispatched = false,
+                            executionMethod = ExecutionMethod.UI_AUTOMATION,
+                            actionType = request.actionType,
+                            detail = "No validated target for CLICK.",
+                            errorReason = "Missing target",
+                        )
+                        val ok = (t.canPerformNativeClick && accessibility.performNativeClick(liveNode)) ||
+                            (t.pixelX >= 0 && t.pixelY >= 0 && accessibility.performTap(t.pixelX.toFloat(), t.pixelY.toFloat()))
+                        ActionResult(
+                            dispatched = ok,
+                            executionMethod = ExecutionMethod.UI_AUTOMATION,
+                            actionType = request.actionType,
+                            detail = if (ok) "Clicked \"${t.textOrLabel ?: request.targetQuery.orEmpty()}\"." else "Click dispatch failed.",
+                            errorReason = if (ok) null else "Click dispatch failed",
+                        )
+                    }
+
+                    UniversalActionType.LONG_PRESS -> {
+                        val t = request.target
+                        val ok = if (t != null && t.pixelX >= 0 && t.pixelY >= 0) {
+                            accessibility.performNativeLongClick(liveNode) ||
+                                accessibility.performTap(t.pixelX.toFloat(), t.pixelY.toFloat(), 650L)
+                        } else {
+                            false
+                        }
+                        ActionResult(
+                            dispatched = ok,
+                            executionMethod = ExecutionMethod.UI_AUTOMATION,
+                            actionType = UniversalActionType.LONG_PRESS,
+                            detail = if (ok) "Long-pressed target." else "Long-press dispatch failed.",
+                            errorReason = if (ok) null else "Long-press failed",
+                        )
+                    }
+
+                    UniversalActionType.TYPE -> {
+                        val t = request.target
+                        val ok = accessibility.performSafeTypeIntoTarget(
+                            text = request.inputText.orEmpty(),
+                            expectedRole = request.targetRole,
+                            targetNode = liveNode,
+                            targetX = t?.pixelX ?: -1,
+                            targetY = t?.pixelY ?: -1,
+                        )
+                        ActionResult(
+                            dispatched = ok,
+                            executionMethod = ExecutionMethod.UI_AUTOMATION,
+                            actionType = UniversalActionType.TYPE,
+                            detail = if (ok) "Typed \"${request.inputText.orEmpty().take(40)}\" into ${request.targetRole}." else "Could not type into compatible ${request.targetRole} field.",
+                            errorReason = if (ok) null else "No compatible input target",
+                        )
+                    }
+
+                    UniversalActionType.SUBMIT -> {
+                        val ok = accessibility.performSubmitAction(liveNode, geometry)
+                        ActionResult(
+                            dispatched = ok,
+                            executionMethod = ExecutionMethod.UI_AUTOMATION,
+                            actionType = UniversalActionType.SUBMIT,
+                            detail = if (ok) "Dispatched SUBMIT action." else "SUBMIT action failed.",
+                            errorReason = if (ok) null else "SUBMIT failed",
+                        )
+                    }
+
+                    UniversalActionType.SCROLL -> {
+                        val dir = goal.scrollDirection ?: ScrollDirection.DOWN
+                        val scrollRes = executeAdaptiveScroll(LavaCommand.Scroll(dir, 520), geometry, accessibility)
+                        val ok = scrollRes.status == CommandExecutionStatus.EXECUTED
+                        ActionResult(
+                            dispatched = ok,
+                            executionMethod = ExecutionMethod.UI_AUTOMATION,
+                            actionType = UniversalActionType.SCROLL,
+                            detail = scrollRes.message,
+                            errorReason = if (ok) null else scrollRes.message,
+                        )
+                    }
+
+                    UniversalActionType.BACK -> {
+                        val ok = accessibility.performSystemBack()
+                        ActionResult(
+                            dispatched = ok,
+                            executionMethod = ExecutionMethod.UI_AUTOMATION,
+                            actionType = UniversalActionType.BACK,
+                            detail = if (ok) "Performed system BACK." else "System BACK failed.",
+                            errorReason = if (ok) null else "BACK failed",
+                        )
+                    }
+
+                    else -> ActionResult(
+                        dispatched = false,
+                        executionMethod = ExecutionMethod.UI_AUTOMATION,
+                        actionType = request.actionType,
+                        detail = "Unsupported UI action ${request.actionType}.",
+                        errorReason = "Unsupported UI action",
+                    )
+                }
+            }
+        }
+
+        val verifier = object : StepVerificationEngine {
+            override suspend fun verify(
+                goal: ExecutionGoal,
+                actionResult: ActionResult,
+                target: ScreenTarget?,
+            ): VerificationResult {
+                if (!actionResult.dispatched) {
+                    return VerificationResult(
+                        status = VerificationStatus.FAILED,
+                        summary = actionResult.errorReason ?: actionResult.detail,
+                    )
+                }
+                val geometry = PrecisionCoordinateMapper.currentDisplayGeometry(context)
+                val accessibility = LavaAccessibilityService.activeService
+                    ?: return VerificationResult(
+                        status = VerificationStatus.UNKNOWN,
+                        summary = "Accessibility unavailable to verify post-action state.",
+                    )
+
+                return when (goal.actionType) {
+                    UniversalActionType.TYPE -> {
+                        delay(160L)
+                        val expected = goal.inputText.orEmpty()
+                        val visible = accessibility.verifyTextVisibleOnScreen(expected, geometry)
+                        val observed = accessibility.readFocusedInputText()
+                        if (visible) {
+                            VerificationResult(
+                                status = VerificationStatus.VERIFIED,
+                                summary = "Verified text \"${expected.take(36)}\" is present in target input.",
+                                observedText = observed,
+                            )
+                        } else {
+                            VerificationResult(
+                                status = VerificationStatus.FAILED,
+                                summary = "Typed text \"${expected.take(36)}\" was NOT observed in target input.",
+                                observedText = observed,
+                            )
+                        }
+                    }
+
+                    UniversalActionType.SCROLL -> {
+                        // executeAdaptiveScroll already performed before/after Accessibility movement verification.
+                        VerificationResult(
+                            status = VerificationStatus.VERIFIED,
+                            summary = actionResult.detail,
+                        )
+                    }
+
+                    else -> {
+                        val changed = kavyaVisionEngine.waitUntilScreenChanges(
+                            previousSnapshot = preActionSnapshot,
+                            accessibility = accessibility,
+                            geometry = geometry,
+                            timeoutMs = 1100L,
+                            pollIntervalMs = 160L,
+                        )
+                        val currentSnap = accessibility.captureScreenStateSnapshot(geometry)
+                        if (changed) {
+                            VerificationResult(
+                                status = VerificationStatus.VERIFIED,
+                                summary = "Verified post-action UI transition (${currentSnap?.activePackage ?: "active screen"}).",
+                                observedPackage = currentSnap?.activePackage,
+                            )
+                        } else {
+                            VerificationResult(
+                                status = VerificationStatus.FAILED,
+                                summary = "No measurable UI change detected after ${goal.actionType.name}.",
+                                observedPackage = currentSnap?.activePackage,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        val memoryRecorder = object : ExecutionMemoryRecorder {
+            override suspend fun onGoalVerified(
+                goal: ExecutionGoal,
+                method: ExecutionMethod,
+                target: ScreenTarget?,
+                verification: VerificationResult,
+            ) {
+                val store = memoryStore ?: return
+                val pkg = verification.observedPackage ?: target?.packageContext ?: goal.targetAppPackage.orEmpty()
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        store.recordVerifiedActionOutcome(
+                            appPackage = pkg,
+                            screenContext = goal.expectedScreenState,
+                            goalDescription = goal.description,
+                            executionMethod = method.name,
+                            recognitionMethod = (target?.recognitionMethod ?: RecognitionLevel.NONE).name,
+                            verificationSummary = verification.summary,
+                            sessionId = sessionIdProvider(),
+                        )
+                    }
+                }
+            }
+
+            override suspend fun onGoalFailed(
+                goal: ExecutionGoal,
+                method: ExecutionMethod,
+                target: ScreenTarget?,
+                reason: String,
+            ) {
+                val store = memoryStore ?: return
+                val pkg = target?.packageContext ?: goal.targetAppPackage
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        store.recordExecutionFailure(
+                            appPackage = pkg,
+                            screenContext = goal.expectedScreenState,
+                            goalDescription = goal.description,
+                            executionMethod = method.name,
+                            reason = reason,
+                            sessionId = sessionIdProvider(),
+                        )
+                    }
+                }
+            }
+
+            override suspend fun onCheckpointUpdated(
+                snapshot: ExecutionProgressSnapshot,
+                goals: List<ExecutionGoal>,
+            ) {
+                val store = memoryStore ?: return
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        store.saveExecutionCheckpoint(
+                            taskCommand = snapshot.taskCommand,
+                            checkpointSummary = "${snapshot.currentGoalTitle} (${snapshot.completedGoals.size}/${goals.size}) [${snapshot.verificationStatus}]",
+                            sessionId = sessionIdProvider(),
+                        )
+                        if (!snapshot.isActive && !snapshot.isBlockedWaitingUser && snapshot.completedGoals.isNotEmpty()) {
+                            store.saveVerifiedWorkflow(
+                                appPackage = goals.firstOrNull { !it.targetAppPackage.isNullOrBlank() }?.targetAppPackage,
+                                commandSummary = snapshot.taskCommand,
+                                verifiedGoalDescriptions = snapshot.completedGoals,
+                                sessionId = sessionIdProvider(),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        return UniversalExecutionCoordinator(
+            contextProvider = contextProvider,
+            directExecutor = directExecutor,
+            recognizer = recognizer,
+            uiExecutor = uiExecutor,
+            verifier = verifier,
+            confirmationHandler = confirmationHandler,
+            memoryRecorder = memoryRecorder,
         )
     }
 }

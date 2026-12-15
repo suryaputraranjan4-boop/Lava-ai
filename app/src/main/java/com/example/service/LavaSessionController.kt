@@ -19,6 +19,11 @@ import com.example.control.InstalledAppResolver
 import com.example.control.LavaAccessibilityService
 import com.example.data.LavaMemoryStore
 import com.example.data.LavaPreferencesRepository
+import com.example.execution.ExecutionGoal
+import com.example.execution.GoalConfirmationHandler
+import com.example.execution.StructuredCommandIntent
+import com.example.execution.UniversalCommandRouter
+import com.example.execution.VerificationStatus
 import com.example.files.LavaFileManager
 import com.example.model.CommandExecutionResult
 import com.example.model.CommandExecutionStatus
@@ -230,6 +235,7 @@ class LavaSessionController private constructor(
     private var activeUserTranscriptId: String? = null
     private var activeAssistantTranscriptId: String? = null
     private var activeToolStepJob: Job? = null
+    private var activeUniversalExecutionJob: Job? = null
     private var toolQueueChannel = Channel<LavaAiEvent.ToolCallRequested>(Channel.UNLIMITED)
     private var toolQueueWorkerJob: Job? = null
     private val cancelledToolCallIds = ConcurrentHashMap.newKeySet<String>()
@@ -533,6 +539,10 @@ class LavaSessionController private constructor(
             state.copy(
                 isAutonomousTaskRunning = false,
                 autonomousStepCount = 0,
+                executionProgress = state.executionProgress?.copy(
+                    isActive = false,
+                    currentAction = "Stopped by user",
+                ),
                 phase = if (state.isSessionActive) LavaSessionPhase.LISTENING else LavaSessionPhase.IDLE,
             )
         }
@@ -570,6 +580,8 @@ class LavaSessionController private constructor(
         if (cancelCurrent) {
             activeToolStepJob?.cancel()
             activeToolStepJob = null
+            activeUniversalExecutionJob?.cancel()
+            activeUniversalExecutionJob = null
         }
     }
 
@@ -999,16 +1011,6 @@ class LavaSessionController private constructor(
         val trimmed = commandText.trim()
         if (trimmed.isEmpty()) return
 
-        if (!aiEngine.isApiKeyConfigured) {
-            _uiState.update {
-                it.copy(
-                    phase = LavaSessionPhase.ERROR,
-                    lastError = "Gemini API key not set. Open Gemini API Key setup and enter your key.",
-                )
-            }
-            return
-        }
-
         if (AutonomousTaskGuard.isStopCommand(trimmed)) {
             stopAutonomousTaskNow()
             appendMessage(
@@ -1034,6 +1036,17 @@ class LavaSessionController private constructor(
             }
         }
 
+        val parsedIntent = UniversalCommandRouter.parseCommand(trimmed)
+        if (!parsedIntent.isDeterministicRoutable && !aiEngine.isApiKeyConfigured) {
+            _uiState.update {
+                it.copy(
+                    phase = LavaSessionPhase.ERROR,
+                    lastError = "Gemini API key not set. Open Gemini API Key setup and enter your key.",
+                )
+            }
+            return
+        }
+
         // New user input always interrupts any ongoing speech immediately.
         if (audioPipeline.isSpeaking.value) {
             interruptAssistantNow()
@@ -1048,6 +1061,11 @@ class LavaSessionController private constructor(
         )
         appendMessage(userMessage)
         persistFinalizedMessageAsync(userMessage, extractUserMemory = true)
+
+        if (parsedIntent.isDeterministicRoutable) {
+            launchUniversalExecutionTask(parsedIntent)
+            return
+        }
 
         scope.launch {
             refreshAiMemoryContext(queryHint = trimmed)
@@ -1072,6 +1090,90 @@ class LavaSessionController private constructor(
                 installedApps = current.installedApps,
             )
         }
+    }
+
+    private fun launchUniversalExecutionTask(intent: StructuredCommandIntent) {
+        activeUniversalExecutionJob?.cancel()
+        val job = scope.launch {
+            _uiState.update {
+                it.copy(
+                    phase = LavaSessionPhase.EXECUTING_TOOL,
+                    isAutonomousTaskRunning = true,
+                    autonomousStepCount = 0,
+                    lastError = null,
+                )
+            }
+            val coordinator = commandExecutor.createUniversalExecutionCoordinator(
+                knownAppsProvider = { _uiState.value.installedApps },
+                connectedServicesProvider = { _uiState.value.preferences.connectedGoogleServices },
+                hasContactsPermissionProvider = { _uiState.value.isContactsPermissionGranted },
+                confirmationHandler = object : GoalConfirmationHandler {
+                    override suspend fun confirmGoal(goal: ExecutionGoal): Boolean {
+                        val req = PendingConfirmationRequest(
+                            id = goal.id,
+                            title = "Confirm Action",
+                            description = goal.description,
+                            actionSummary = goal.expectedResult.ifBlank { goal.description },
+                            confirmLabel = "Confirm",
+                        )
+                        val deferred = CompletableDeferred<Boolean>()
+                        pendingConfirmationDeferred = deferred
+                        _uiState.update { it.copy(pendingConfirmation = req) }
+                        return try {
+                            deferred.await()
+                        } finally {
+                            if (pendingConfirmationDeferred === deferred) {
+                                pendingConfirmationDeferred = null
+                            }
+                            _uiState.update { it.copy(pendingConfirmation = null) }
+                        }
+                    }
+                },
+            )
+
+            val runResult = coordinator.executeIntent(intent = intent) { progress ->
+                _uiState.update { state ->
+                    state.copy(
+                        executionProgress = progress,
+                        autonomousStepCount = progress.completedGoals.size,
+                    )
+                }
+            }
+
+            val status = when {
+                runResult.completed -> CommandExecutionStatus.EXECUTED
+                else -> CommandExecutionStatus.FAILED
+            }
+            val logEntry = ToolExecutionLogEntry(
+                id = UUID.randomUUID().toString(),
+                timestampMs = System.currentTimeMillis(),
+                commandName = intent.mainIntent.name,
+                parametersSummary = intent.desiredOutcome.take(80),
+                coordinatesSummary = null,
+                status = status,
+                detail = runResult.summary,
+                verifiedWithFreshFrame = runResult.lastVerification?.status == VerificationStatus.VERIFIED,
+                executionMethod = _uiState.value.executionProgress?.executionMethod?.name,
+                recognitionMethod = runResult.lastRecognition.name,
+                verificationStatus = (runResult.lastVerification?.status ?: VerificationStatus.UNKNOWN).name,
+            )
+            _uiState.update { state ->
+                state.copy(
+                    isAutonomousTaskRunning = false,
+                    toolLogs = (listOf(logEntry) + state.toolLogs).take(40),
+                    phase = if (state.isSessionActive) LavaSessionPhase.LISTENING else LavaSessionPhase.IDLE,
+                )
+            }
+            val assistantMsg = ConversationMessage(
+                id = UUID.randomUUID().toString(),
+                role = ConversationRole.ASSISTANT,
+                text = runResult.summary,
+                toolStatus = status,
+            )
+            appendMessage(assistantMsg)
+            persistFinalizedMessageAsync(assistantMsg, extractUserMemory = false)
+        }
+        activeUniversalExecutionJob = job
     }
 
     fun executeDirectCommandForVerification(command: LavaCommand) {

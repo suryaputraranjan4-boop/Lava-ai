@@ -7,9 +7,9 @@ package com.example.screen
 data class DisplayGeometry(
     val widthPx: Int,
     val heightPx: Int,
-    val densityDpi: Int,
-    val rotationDegrees: Int,
-    val densityScale: Float,
+    val densityDpi: Int = 420,
+    val rotationDegrees: Int = 0,
+    val densityScale: Float = densityDpi / 160f,
     val statusBarInsetTop: Int = 0,
     val navBarInsetBottom: Int = 0,
     val navBarInsetLeft: Int = 0,

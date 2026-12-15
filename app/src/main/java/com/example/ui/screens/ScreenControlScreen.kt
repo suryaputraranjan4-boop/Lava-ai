@@ -54,6 +54,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.execution.ExecutionProgressSnapshot
+import com.example.execution.VerificationStatus
 import com.example.model.CommandExecutionStatus
 import com.example.model.LavaAssistantUiState
 import com.example.model.LavaCommand
@@ -101,6 +103,13 @@ fun ScreenControlScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = colorScheme.onSurfaceVariant,
                     )
+                }
+            }
+
+            // Live Universal Execution Progress Card (Phase 14)
+            uiState.executionProgress?.let { progress ->
+                item {
+                    LiveExecutionProgressCard(progress = progress)
                 }
             }
 
@@ -539,6 +548,20 @@ private fun ToolLogCard(entry: ToolExecutionLogEntry) {
                 color = colorScheme.onSurfaceVariant,
             )
 
+            val metaParts = buildList {
+                entry.executionMethod?.takeIf { it.isNotBlank() && it != "NONE" }?.let { add("Route: $it") }
+                entry.recognitionMethod?.takeIf { it.isNotBlank() && it != "NONE" }?.let { add("Recog: $it") }
+                entry.verificationStatus?.takeIf { it.isNotBlank() }?.let { add("Verify: $it") }
+            }
+            if (metaParts.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = metaParts.joinToString(" • "),
+                    style = LavaMonoLabelStyle,
+                    color = colorScheme.primary,
+                )
+            }
+
             if (entry.verifiedWithFreshFrame) {
                 Spacer(modifier = Modifier.height(6.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -555,6 +578,104 @@ private fun ToolLogCard(entry: ToolExecutionLogEntry) {
                         color = extended.screenCyan,
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LiveExecutionProgressCard(progress: ExecutionProgressSnapshot) {
+    val colorScheme = MaterialTheme.colorScheme
+    val extended = LavaThemeTokens.extendedColors
+
+    val (verifyLabel, verifyColor, verifyBg) = when (progress.verificationStatus) {
+        VerificationStatus.VERIFIED -> Triple("VERIFIED", extended.liveMint, extended.liveMintContainer)
+        VerificationStatus.FAILED -> Triple("FAILED", extended.restrictedRose, extended.restrictedContainer)
+        VerificationStatus.UNKNOWN -> Triple("CHECKING", extended.bargeInAmber, extended.bargeInContainer)
+    }
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = colorScheme.surfaceContainerHigh),
+        border = BorderStroke(
+            1.dp,
+            if (progress.isBlockedWaitingUser) extended.bargeInAmber.copy(alpha = 0.65f) else colorScheme.primary.copy(alpha = 0.45f),
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("live_execution_progress_card"),
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = "Live Execution Progress",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = colorScheme.onSurface,
+                )
+                Surface(shape = CircleShape, color = verifyBg) {
+                    Text(
+                        text = verifyLabel,
+                        style = LavaMonoLabelStyle,
+                        color = verifyColor,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "Task: ${progress.taskCommand}",
+                style = MaterialTheme.typography.bodySmall,
+                color = colorScheme.onSurface,
+            )
+            Text(
+                text = "Goal: ${progress.currentGoalTitle}",
+                style = MaterialTheme.typography.bodySmall,
+                color = colorScheme.primary,
+            )
+            if (progress.currentAction.isNotBlank()) {
+                Text(
+                    text = "Action: ${progress.currentAction}",
+                    style = LavaMonoLabelStyle,
+                    color = colorScheme.onSurfaceVariant,
+                )
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "Method: ${progress.executionMethod.name} • Recognition: ${progress.recognitionMethod.name} • Done: ${progress.completedGoals.size} • Pending: ${progress.pendingGoals.size}",
+                style = LavaMonoLabelStyle,
+                color = extended.screenCyan,
+            )
+
+            if (progress.completedGoals.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Completed: ${progress.completedGoals.joinToString(" -> ")}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = extended.liveMint,
+                )
+            }
+
+            if (!progress.recoveryStatus.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Recovery: ${progress.recoveryStatus}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = extended.bargeInAmber,
+                )
+            }
+
+            if (progress.isBlockedWaitingUser && !progress.blockerPrompt.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = progress.blockerPrompt,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = extended.restrictedRose,
+                )
             }
         }
     }

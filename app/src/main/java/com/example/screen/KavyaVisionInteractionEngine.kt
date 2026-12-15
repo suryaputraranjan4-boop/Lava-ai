@@ -5,6 +5,7 @@ import android.util.Base64
 import android.util.Log
 import com.example.control.LavaAccessibilityService
 import com.example.control.ScreenUiSnapshot
+import com.example.execution.SemanticUiRole
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -71,6 +72,8 @@ data class KavyaVisualAction(
     val waitDurationMs: Long = 1000L,
     val expectedResult: String = "",
     val spokenAnnouncement: String = "",
+    val semanticRole: SemanticUiRole = SemanticUiRole.UNKNOWN,
+    val visualEvidence: String = "",
 ) {
     fun resolveNormalizedPoint(): NormalizedCoordinates? {
         boundingBox?.center()?.let { return it }
@@ -151,7 +154,9 @@ CRITICAL INSTRUCTIONS:
     "scroll_direction": "DOWN",
     "wait_duration_ms": 1000,
     "expected_result": "What should change after this action",
-    "spoken_announcement": "Short natural feedback"
+    "spoken_announcement": "Short natural feedback",
+    "semantic_role": "BUTTON | TEXT_INPUT | SEARCH_INPUT | ADDRESS_INPUT | MESSAGE_COMPOSER | SEND_BUTTON | MENU | LIST_ITEM | TAB | CHECKBOX | SCROLL_CONTAINER | DIALOG | BACK_BUTTON | UNKNOWN",
+    "visual_evidence": "Brief visual evidence supporting this role and target"
   }
 }
         """.trimIndent()
@@ -197,6 +202,8 @@ CRITICAL INSTRUCTIONS:
             val waitDuration = (readLong(actionObj, "wait_duration_ms") ?: 1000L).coerceIn(150L, 10000L)
             val expectedResult = (actionObj["expected_result"] as? String).orEmpty()
             val spokenFeedback = (actionObj["spoken_announcement"] as? String).orEmpty()
+            val semanticRole = SemanticUiRole.fromString(actionObj["semantic_role"] as? String)
+            val visualEvidence = (actionObj["visual_evidence"] as? String).orEmpty()
 
             val action = KavyaVisualAction(
                 type = actionType,
@@ -215,6 +222,8 @@ CRITICAL INSTRUCTIONS:
                 waitDurationMs = waitDuration,
                 expectedResult = expectedResult,
                 spokenAnnouncement = spokenFeedback,
+                semanticRole = semanticRole,
+                visualEvidence = visualEvidence,
             )
 
             val requiresTarget = actionType in setOf(
@@ -512,6 +521,7 @@ data class HierarchicalRecognitionOutcome(
     val reason: String = "",
     val geminiAction: KavyaVisualAction? = null,
     val geminiDescription: String = "",
+    val semanticRole: SemanticUiRole = SemanticUiRole.UNKNOWN,
     val diagnostics: LevelTimingDiagnostics = LevelTimingDiagnostics(),
 )
 
@@ -746,10 +756,16 @@ class KavyaVisionInteractionEngine(
             .build()
     }
 
-    private val visionModels = listOf(
-        "gemini-2.5-flash",
-        "gemini-2.0-flash",
-    )
+    companion object {
+        val VISION_FALLBACK_MODELS = listOf(
+            "gemini-3.8-flash",
+            "gemini-3.1-pro-preview",
+            "gemini-4-hydrogen",
+            "gemini-3.5-flash-lite",
+        )
+    }
+
+    private val visionModels = VISION_FALLBACK_MODELS
 
     /**
      * Captures a fresh screen observation combining the live Accessibility hierarchy

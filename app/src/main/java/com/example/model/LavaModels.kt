@@ -1,6 +1,7 @@
 package com.example.model
 
 import android.graphics.Bitmap
+import com.example.execution.ExecutionProgressSnapshot
 
 enum class LanguageMode(val displayName: String, val shortCode: String) {
     AUTO("Auto (EN / Hinglish / HI)", "AUTO"),
@@ -229,6 +230,7 @@ sealed interface LavaCommand {
 
     data class TypeText(
         val text: String,
+        val expectedRole: String? = null,
     ) : LavaCommand {
         override val commandName: String = "TYPE_TEXT"
     }
@@ -394,6 +396,9 @@ data class ToolExecutionLogEntry(
     val status: CommandExecutionStatus,
     val detail: String,
     val verifiedWithFreshFrame: Boolean,
+    val executionMethod: String? = null,
+    val recognitionMethod: String? = null,
+    val verificationStatus: String? = null,
 )
 
 enum class ConversationRole {
@@ -469,6 +474,7 @@ data class LavaAssistantUiState(
     val pendingConfirmation: PendingConfirmationRequest? = null,
     val isAutonomousTaskRunning: Boolean = false,
     val autonomousStepCount: Int = 0,
+    val executionProgress: ExecutionProgressSnapshot? = null,
     val preferences: LavaPreferences = LavaPreferences(),
     val isPreferencesLoaded: Boolean = false,
     val lastError: String? = null,

@@ -9,9 +9,35 @@ import com.example.data.LavaMemoryRecord
 import com.example.data.LavaMemoryStore
 import com.example.data.LavaMemoryTypes
 import com.example.data.LearnedUiSelector
+import com.example.execution.ActionRequest
+import com.example.execution.ActionResult
+import com.example.execution.DirectActionResolver
+import com.example.execution.DirectRouteContext
+import com.example.execution.DirectRouteDecision
+import com.example.execution.DirectRouteKind
+import com.example.execution.DirectStepExecutor
+import com.example.execution.DynamicGoalPlanner
+import com.example.execution.ExecutionGoal
+import com.example.execution.ExecutionGoalStatus
+import com.example.execution.ExecutionMethod
+import com.example.execution.GoalConfirmationHandler
+import com.example.execution.ScreenTarget
+import com.example.execution.ScreenTargetRecognizer
+import com.example.execution.SemanticUiRole
+import com.example.execution.StepVerificationEngine
+import com.example.execution.UiStepActionExecutor
+import com.example.execution.UniversalActionType
+import com.example.execution.UniversalCommandRouter
+import com.example.execution.UniversalExecutionCoordinator
+import com.example.execution.UniversalIntent
+import com.example.execution.UniversalSemanticClassifier
+import com.example.execution.VerificationResult
+import com.example.execution.VerificationStatus
+import com.example.model.InstalledAppInfo
 import com.example.screen.DisplayGeometry
 import com.example.screen.HierarchicalRecognitionOutcome
 import com.example.screen.HierarchicalTargetRecognizer
+import com.example.screen.KavyaVisionInteractionEngine
 import com.example.screen.KavyaVisionParser
 import com.example.screen.LocalMatchMethod
 import com.example.screen.OpenCvMatchValidator
@@ -550,6 +576,494 @@ class ScreenIntelligenceHierarchyTest {
         assertEquals("Settings", HierarchicalTargetRecognizer.extractDirectTargetQuery("Open Settings icon"))
         assertNull(HierarchicalTargetRecognizer.extractDirectTargetQuery("Scroll down to see more results"))
         assertNull(HierarchicalTargetRecognizer.extractDirectTargetQuery("Go back"))
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 17 — Universal Intelligent Execution System Tests
+    // -------------------------------------------------------------------------
+
+    private val sampleInstalledApps = listOf(
+        InstalledAppInfo("Chrome", "com.android.chrome"),
+        InstalledAppInfo("YouTube", "com.google.android.youtube"),
+        InstalledAppInfo("Settings", "com.android.settings"),
+        InstalledAppInfo("WhatsApp", "com.whatsapp"),
+    )
+
+    @Test
+    fun universalCommandRouter_parsesEnglishAndHinglishAcrossAppsWithoutSwitchingDestinations() {
+        val chromeOpen = UniversalCommandRouter.parseCommand("Chrome kholo")
+        assertEquals(UniversalIntent.OPEN_APP, chromeOpen.mainIntent)
+        assertEquals("Chrome", chromeOpen.targetAppQuery)
+        assertTrue(chromeOpen.explicitDestinationRequested)
+
+        val chromeSearch = UniversalCommandRouter.parseCommand("Chrome par Minecraft search karo")
+        assertEquals(UniversalIntent.WEB_SEARCH, chromeSearch.mainIntent)
+        assertEquals("Chrome", chromeSearch.targetAppQuery)
+        assertEquals("Minecraft", chromeSearch.searchQuery)
+        assertEquals(SemanticUiRole.ADDRESS_INPUT, chromeSearch.targetRole)
+
+        val ytSearch = UniversalCommandRouter.parseCommand("YouTube par Minecraft search karo")
+        assertEquals(UniversalIntent.APP_SEARCH, ytSearch.mainIntent)
+        assertEquals("YouTube", ytSearch.targetAppQuery)
+        assertEquals("Minecraft", ytSearch.searchQuery)
+        assertEquals(SemanticUiRole.SEARCH_INPUT, ytSearch.targetRole)
+
+        val settingsSearch = UniversalCommandRouter.parseCommand("Settings mein Wi-Fi search karo")
+        assertEquals(UniversalIntent.SETTINGS_SEARCH, settingsSearch.mainIntent)
+        assertEquals("Settings", settingsSearch.targetAppQuery)
+        assertEquals("Wi-Fi", settingsSearch.searchQuery)
+
+        val msgSend = UniversalCommandRouter.parseCommand("Rahul ko WhatsApp par message bhejo: Hello bro")
+        assertEquals(UniversalIntent.MESSAGE_SEND, msgSend.mainIntent)
+        assertEquals("Rahul", msgSend.recipient)
+        assertEquals("Hello bro", msgSend.messageContent)
+        assertTrue(msgSend.requiresConfirmation)
+
+        val msgPrepare = UniversalCommandRouter.parseCommand("Rahul ko WhatsApp par message likho: Hello bro")
+        assertEquals(UniversalIntent.MESSAGE_PREPARE, msgPrepare.mainIntent)
+        assertFalse(msgPrepare.requiresConfirmation)
+
+        val directDecisionChrome = DirectActionResolver.evaluateForGoal(
+            goal = DynamicGoalPlanner.buildInitialPlan(chromeSearch)[1],
+            context = DirectRouteContext(installedApps = sampleInstalledApps),
+        )
+        assertTrue(directDecisionChrome.supported)
+        assertEquals(DirectRouteKind.ACTION_VIEW_SEARCH_URL, directDecisionChrome.routeKind)
+        assertEquals("com.android.chrome", directDecisionChrome.targetPackage)
+        assertTrue(directDecisionChrome.uriString!!.contains("google.com/search?q=Minecraft"))
+    }
+
+    @Test
+    fun directRouteSuccess_skipsUiFallbackAndShortCircuitsRedundantSubmit() = runTest {
+        var directCalls = 0
+        var recognizerCalls = 0
+        var uiActionCalls = 0
+
+        val coordinator = UniversalExecutionCoordinator(
+            contextProvider = { DirectRouteContext(installedApps = sampleInstalledApps) },
+            directExecutor = object : DirectStepExecutor {
+                override suspend fun executeDirect(
+                    goal: ExecutionGoal,
+                    decision: DirectRouteDecision,
+                ): Pair<ActionResult, VerificationResult> {
+                    directCalls++
+                    return ActionResult(
+                        dispatched = true,
+                        executionMethod = ExecutionMethod.DIRECT,
+                        actionType = goal.actionType,
+                        detail = "Direct ${decision.routeKind} succeeded",
+                        targetPackage = decision.targetPackage,
+                    ) to VerificationResult(
+                        status = VerificationStatus.VERIFIED,
+                        summary = "Verified direct ${decision.routeKind}",
+                        observedPackage = decision.targetPackage,
+                    )
+                }
+            },
+            recognizer = object : ScreenTargetRecognizer {
+                override suspend fun recognizeTarget(goal: ExecutionGoal, attempt: Int): ScreenTarget? {
+                    recognizerCalls++
+                    return null
+                }
+            },
+            uiExecutor = object : UiStepActionExecutor {
+                override suspend fun executeUiAction(request: ActionRequest, goal: ExecutionGoal): ActionResult {
+                    uiActionCalls++
+                    error("UI executor must not run when direct route verifies")
+                }
+            },
+            verifier = object : StepVerificationEngine {
+                override suspend fun verify(goal: ExecutionGoal, actionResult: ActionResult, target: ScreenTarget?): VerificationResult {
+                    return VerificationResult(VerificationStatus.VERIFIED, "OK")
+                }
+            },
+            confirmationHandler = object : GoalConfirmationHandler {
+                override suspend fun confirmGoal(goal: ExecutionGoal): Boolean = true
+            },
+        )
+
+        val result = coordinator.executeCommand("Chrome par Minecraft search karo")
+        assertTrue(result.completed)
+        assertEquals(2, directCalls) // g1 OPEN_APP + g2 ACTION_VIEW_SEARCH_URL
+        assertEquals(0, recognizerCalls)
+        assertEquals(0, uiActionCalls)
+        // Dependent g3 SUBMIT was cleanly skipped because direct search URL already loaded results
+        assertEquals(ExecutionGoalStatus.SKIPPED, result.goals.last().status)
+    }
+
+    @Test
+    fun directRouteFailure_fallsBackToUiOnlyForThatStepAndNeverRepeatsVerifiedGoals() = runTest {
+        var openAppExecutions = 0
+        val uiActionsExecuted = mutableListOf<UniversalActionType>()
+
+        val coordinator = UniversalExecutionCoordinator(
+            contextProvider = { DirectRouteContext(installedApps = sampleInstalledApps) },
+            directExecutor = object : DirectStepExecutor {
+                override suspend fun executeDirect(
+                    goal: ExecutionGoal,
+                    decision: DirectRouteDecision,
+                ): Pair<ActionResult, VerificationResult> {
+                    return if (goal.actionType == UniversalActionType.OPEN_APP) {
+                        openAppExecutions++
+                        ActionResult(true, ExecutionMethod.DIRECT, goal.actionType, "Opened Chrome", targetPackage = "com.android.chrome") to
+                            VerificationResult(VerificationStatus.VERIFIED, "Chrome foreground", observedPackage = "com.android.chrome")
+                    } else {
+                        // Direct search URL fails -> must fall back to UI ONLY for g2 TYPE, never repeating g1 OPEN_APP!
+                        ActionResult(false, ExecutionMethod.DIRECT, goal.actionType, "Direct search failed", errorReason = "Handler rejected") to
+                            VerificationResult(VerificationStatus.FAILED, "Direct search URL failed")
+                    }
+                }
+            },
+            recognizer = object : ScreenTargetRecognizer {
+                override suspend fun recognizeTarget(goal: ExecutionGoal, attempt: Int): ScreenTarget {
+                    return ScreenTarget(
+                        semanticRole = goal.targetRole,
+                        textOrLabel = "Address bar",
+                        packageContext = "com.android.chrome",
+                        pixelX = 540,
+                        pixelY = 140,
+                        recognitionMethod = RecognitionLevel.LEVEL_1_ACCESSIBILITY,
+                        confidence = 0.96f,
+                        isValidated = true,
+                    )
+                }
+            },
+            uiExecutor = object : UiStepActionExecutor {
+                override suspend fun executeUiAction(request: ActionRequest, goal: ExecutionGoal): ActionResult {
+                    uiActionsExecuted.add(request.actionType)
+                    return ActionResult(true, ExecutionMethod.UI_AUTOMATION, request.actionType, "Executed ${request.actionType}")
+                }
+            },
+            verifier = object : StepVerificationEngine {
+                override suspend fun verify(goal: ExecutionGoal, actionResult: ActionResult, target: ScreenTarget?): VerificationResult {
+                    return VerificationResult(VerificationStatus.VERIFIED, "Verified ${goal.actionType}")
+                }
+            },
+            confirmationHandler = object : GoalConfirmationHandler {
+                override suspend fun confirmGoal(goal: ExecutionGoal): Boolean = true
+            },
+        )
+
+        val result = coordinator.executeCommand("Chrome par Minecraft search karo")
+        assertTrue(result.completed)
+        assertEquals(1, openAppExecutions) // Completed goal g1 NEVER repeated!
+        // Strictly separated TYPE then SUBMIT executed via UI fallback
+        assertEquals(listOf(UniversalActionType.TYPE, UniversalActionType.SUBMIT), uiActionsExecuted)
+        assertEquals(listOf("g1_open_destination", "g2_type_search", "g3_submit_search"), result.executedGoalIds)
+    }
+
+    @Test
+    fun perStepDirectReevaluation_evaluatesDirectRouteFreshOnSubsequentGoalAfterUiStep() = runTest {
+        val methodsByGoal = mutableMapOf<String, ExecutionMethod>()
+        val goals = listOf(
+            ExecutionGoal(
+                id = "g1_click_tab",
+                description = "Click Videos tab",
+                intent = UniversalIntent.CLICK_ELEMENT,
+                actionType = UniversalActionType.CLICK,
+                targetElementQuery = "Videos",
+                targetRole = SemanticUiRole.TAB,
+            ),
+            ExecutionGoal(
+                id = "g2_open_chrome",
+                description = "Open Chrome",
+                intent = UniversalIntent.OPEN_APP,
+                actionType = UniversalActionType.OPEN_APP,
+                targetAppQuery = "Chrome",
+                dependencies = listOf("g1_click_tab"),
+            ),
+        )
+
+        val coordinator = UniversalExecutionCoordinator(
+            contextProvider = { DirectRouteContext(installedApps = sampleInstalledApps) },
+            directExecutor = object : DirectStepExecutor {
+                override suspend fun executeDirect(goal: ExecutionGoal, decision: DirectRouteDecision): Pair<ActionResult, VerificationResult> {
+                    methodsByGoal[goal.id] = ExecutionMethod.DIRECT
+                    return ActionResult(true, ExecutionMethod.DIRECT, goal.actionType, "Opened") to
+                        VerificationResult(VerificationStatus.VERIFIED, "Foreground verified")
+                }
+            },
+            recognizer = object : ScreenTargetRecognizer {
+                override suspend fun recognizeTarget(goal: ExecutionGoal, attempt: Int): ScreenTarget {
+                    return ScreenTarget(
+                        semanticRole = SemanticUiRole.TAB,
+                        textOrLabel = "Videos",
+                        pixelX = 300,
+                        pixelY = 200,
+                        recognitionMethod = RecognitionLevel.LEVEL_1_ACCESSIBILITY,
+                        confidence = 0.95f,
+                        isValidated = true,
+                    )
+                }
+            },
+            uiExecutor = object : UiStepActionExecutor {
+                override suspend fun executeUiAction(request: ActionRequest, goal: ExecutionGoal): ActionResult {
+                    methodsByGoal[goal.id] = ExecutionMethod.UI_AUTOMATION
+                    return ActionResult(true, ExecutionMethod.UI_AUTOMATION, request.actionType, "Clicked")
+                }
+            },
+            verifier = object : StepVerificationEngine {
+                override suspend fun verify(goal: ExecutionGoal, actionResult: ActionResult, target: ScreenTarget?): VerificationResult {
+                    return VerificationResult(VerificationStatus.VERIFIED, "UI updated")
+                }
+            },
+            confirmationHandler = object : GoalConfirmationHandler {
+                override suspend fun confirmGoal(goal: ExecutionGoal): Boolean = true
+            },
+        )
+
+        val intent = UniversalCommandRouter.parseCommand("Tap Videos")
+        val res = coordinator.executeIntent(intent, initialGoals = goals)
+        assertTrue(res.completed)
+        assertEquals(ExecutionMethod.UI_AUTOMATION, methodsByGoal["g1_click_tab"])
+        assertEquals(ExecutionMethod.DIRECT, methodsByGoal["g2_open_chrome"])
+    }
+
+    @Test
+    fun wrongEditableFieldIsRejected_andRoleScopedMatcherNeverTypesIntoWrongInput() = runTest {
+        val messageBox = UiElementSnapshot(
+            index = 0,
+            left = 60,
+            top = 2050,
+            right = 920,
+            bottom = 2180,
+            hintText = "Type a message",
+            viewIdResourceName = "com.whatsapp:id/entry",
+            className = "android.widget.EditText",
+            packageName = "com.whatsapp",
+            isEditable = true,
+            isClickable = true,
+        )
+        assertEquals(SemanticUiRole.MESSAGE_COMPOSER, UniversalSemanticClassifier.classify(messageBox))
+
+        // Requesting ADDRESS_INPUT when only MESSAGE_COMPOSER exists MUST fail safely!
+        val wrongRoleLookup = AccessibilityUiMatcher.findEditableTargetByRole(
+            expectedRole = SemanticUiRole.ADDRESS_INPUT,
+            targetQuery = "address bar",
+            widthPx = phoneGeometry.widthPx,
+            heightPx = phoneGeometry.heightPx,
+            activePackage = "com.whatsapp",
+            candidates = listOf(messageBox),
+        )
+        assertEquals(AccessibilityLookupStatus.NOT_FOUND, wrongRoleLookup.status)
+
+        // Coordinator also blocks typing if recognizer returns incompatible semantic role.
+        var uiDispatched = 0
+        val coordinator = UniversalExecutionCoordinator(
+            contextProvider = { DirectRouteContext() },
+            directExecutor = object : DirectStepExecutor {
+                override suspend fun executeDirect(goal: ExecutionGoal, decision: DirectRouteDecision) =
+                    error("Unused")
+            },
+            recognizer = object : ScreenTargetRecognizer {
+                override suspend fun recognizeTarget(goal: ExecutionGoal, attempt: Int): ScreenTarget {
+                    return ScreenTarget(
+                        semanticRole = SemanticUiRole.MESSAGE_COMPOSER,
+                        textOrLabel = "Type a message",
+                        pixelX = 400,
+                        pixelY = 2100,
+                        recognitionMethod = RecognitionLevel.LEVEL_1_ACCESSIBILITY,
+                        confidence = 0.9f,
+                        isValidated = true,
+                    )
+                }
+            },
+            uiExecutor = object : UiStepActionExecutor {
+                override suspend fun executeUiAction(request: ActionRequest, goal: ExecutionGoal): ActionResult {
+                    uiDispatched++
+                    return ActionResult(true, ExecutionMethod.UI_AUTOMATION, request.actionType, "Typed")
+                }
+            },
+            verifier = object : StepVerificationEngine {
+                override suspend fun verify(goal: ExecutionGoal, actionResult: ActionResult, target: ScreenTarget?) =
+                    VerificationResult(VerificationStatus.VERIFIED, "OK")
+            },
+            confirmationHandler = object : GoalConfirmationHandler {
+                override suspend fun confirmGoal(goal: ExecutionGoal): Boolean = true
+            },
+            maxRetriesPerGoal = 1,
+        )
+
+        val wrongTypeGoal = ExecutionGoal(
+            id = "g_type_url",
+            description = "Type URL",
+            intent = UniversalIntent.WEB_SEARCH,
+            actionType = UniversalActionType.TYPE,
+            targetRole = SemanticUiRole.ADDRESS_INPUT,
+            inputText = "Minecraft",
+        )
+        val res = coordinator.executeIntent(
+            intent = UniversalCommandRouter.parseCommand("Type Minecraft"),
+            initialGoals = listOf(wrongTypeGoal),
+        )
+        assertFalse(res.completed)
+        assertEquals(0, uiDispatched)
+    }
+
+    @Test
+    fun verificationFailureTriggersBoundedRecovery_andNeverTreatsDispatchAsVerified() = runTest {
+        var verifyAttempts = 0
+        val coordinator = UniversalExecutionCoordinator(
+            contextProvider = { DirectRouteContext() },
+            directExecutor = object : DirectStepExecutor {
+                override suspend fun executeDirect(goal: ExecutionGoal, decision: DirectRouteDecision) =
+                    error("Unused")
+            },
+            recognizer = object : ScreenTargetRecognizer {
+                override suspend fun recognizeTarget(goal: ExecutionGoal, attempt: Int): ScreenTarget {
+                    return ScreenTarget(
+                        semanticRole = SemanticUiRole.BUTTON,
+                        textOrLabel = "Next",
+                        pixelX = 500,
+                        pixelY = 1800,
+                        recognitionMethod = RecognitionLevel.LEVEL_1_ACCESSIBILITY,
+                        confidence = 0.92f,
+                        isValidated = true,
+                    )
+                }
+            },
+            uiExecutor = object : UiStepActionExecutor {
+                override suspend fun executeUiAction(request: ActionRequest, goal: ExecutionGoal): ActionResult {
+                    // Always reports dispatched=true, yet verification returns FAILED on attempt 1 and VERIFIED on attempt 2!
+                    return ActionResult(true, ExecutionMethod.UI_AUTOMATION, request.actionType, "Dispatched")
+                }
+            },
+            verifier = object : StepVerificationEngine {
+                override suspend fun verify(goal: ExecutionGoal, actionResult: ActionResult, target: ScreenTarget?): VerificationResult {
+                    verifyAttempts++
+                    return if (verifyAttempts == 1) {
+                        VerificationResult(VerificationStatus.FAILED, "Screen did not change on first try")
+                    } else {
+                        VerificationResult(VerificationStatus.VERIFIED, "Screen transitioned on recovery retry")
+                    }
+                }
+            },
+            confirmationHandler = object : GoalConfirmationHandler {
+                override suspend fun confirmGoal(goal: ExecutionGoal): Boolean = true
+            },
+            maxRetriesPerGoal = 2,
+        )
+
+        val res = coordinator.executeCommand("Tap Next")
+        assertTrue(res.completed)
+        assertEquals(2, verifyAttempts)
+        assertEquals(VerificationStatus.VERIFIED, res.lastVerification?.status)
+    }
+
+    @Test
+    fun messageSendRequiresConfirmation_andDecliningStopsBeforeSend() = runTest {
+        var confirmationAsked = false
+        var sendClicked = false
+
+        val coordinator = UniversalExecutionCoordinator(
+            contextProvider = { DirectRouteContext(installedApps = sampleInstalledApps) },
+            directExecutor = object : DirectStepExecutor {
+                override suspend fun executeDirect(goal: ExecutionGoal, decision: DirectRouteDecision): Pair<ActionResult, VerificationResult> {
+                    return ActionResult(true, ExecutionMethod.DIRECT, goal.actionType, "Opened chat") to
+                        VerificationResult(VerificationStatus.VERIFIED, "Chat open")
+                }
+            },
+            recognizer = object : ScreenTargetRecognizer {
+                override suspend fun recognizeTarget(goal: ExecutionGoal, attempt: Int): ScreenTarget {
+                    return ScreenTarget(
+                        semanticRole = goal.targetRole,
+                        textOrLabel = goal.targetElementQuery,
+                        pixelX = 500,
+                        pixelY = 2100,
+                        recognitionMethod = RecognitionLevel.LEVEL_1_ACCESSIBILITY,
+                        confidence = 0.95f,
+                        isValidated = true,
+                    )
+                }
+            },
+            uiExecutor = object : UiStepActionExecutor {
+                override suspend fun executeUiAction(request: ActionRequest, goal: ExecutionGoal): ActionResult {
+                    if (goal.intent == UniversalIntent.MESSAGE_SEND) sendClicked = true
+                    return ActionResult(true, ExecutionMethod.UI_AUTOMATION, request.actionType, "Done")
+                }
+            },
+            verifier = object : StepVerificationEngine {
+                override suspend fun verify(goal: ExecutionGoal, actionResult: ActionResult, target: ScreenTarget?) =
+                    VerificationResult(VerificationStatus.VERIFIED, "Verified")
+            },
+            confirmationHandler = object : GoalConfirmationHandler {
+                override suspend fun confirmGoal(goal: ExecutionGoal): Boolean {
+                    confirmationAsked = true
+                    return false // User declines!
+                }
+            },
+        )
+
+        val res = coordinator.executeCommand("Rahul ko WhatsApp par message bhejo: Hello")
+        assertTrue(confirmationAsked)
+        assertFalse(sendClicked)
+        assertFalse(res.completed)
+        assertTrue(res.blockedForUser)
+        assertEquals(ExecutionGoalStatus.BLOCKED_CONFIRMATION, res.goals.last().status)
+    }
+
+    @Test
+    fun visionFallbackUsesNonRetiredGemini38And31ProModels_andParsesSemanticRole() {
+        val models = KavyaVisionInteractionEngine.VISION_FALLBACK_MODELS
+        assertTrue(models.contains("gemini-3.8-flash"))
+        assertTrue(models.contains("gemini-3.1-pro-preview"))
+        assertTrue(models.none { it.contains("gemini-2.0") || it.contains("gemini-2.5") })
+
+        val sampleJson = """
+            {
+              "screen_understanding": {"description": "Chrome home screen", "target_found": true},
+              "action": {
+                "type": "tap",
+                "target": "Search or type URL",
+                "confidence": 0.94,
+                "normalized_x": 0.50,
+                "normalized_y": 0.12,
+                "semantic_role": "ADDRESS_INPUT",
+                "visual_evidence": "Top browser omnibox pill"
+              }
+            }
+        """.trimIndent()
+        val (understanding, action) = KavyaVisionParser.parseStructuredActionResponse(sampleJson, "Focus address bar")
+        assertTrue(understanding.targetFound)
+        assertNotNull(action)
+        assertEquals(SemanticUiRole.ADDRESS_INPUT, action!!.semanticRole)
+        assertEquals("Top browser omnibox pill", action.visualEvidence)
+    }
+
+    @Test
+    fun replanPreservingVerified_neverDropsOrRequeuesCompletedGoals() {
+        val existing = listOf(
+            ExecutionGoal("g1", "Open Chrome", UniversalIntent.OPEN_APP, UniversalActionType.OPEN_APP, status = ExecutionGoalStatus.VERIFIED),
+            ExecutionGoal("g2", "Type query", UniversalIntent.WEB_SEARCH, UniversalActionType.TYPE, status = ExecutionGoalStatus.FAILED),
+        )
+        val replanned = DynamicGoalPlanner.replanPreservingVerified(
+            existingGoals = existing,
+            replacementPendingGoals = listOf(
+                ExecutionGoal("g1", "Open Chrome again", UniversalIntent.OPEN_APP, UniversalActionType.OPEN_APP, status = ExecutionGoalStatus.PENDING),
+                ExecutionGoal("g2_alt", "Tap search icon then type", UniversalIntent.WEB_SEARCH, UniversalActionType.TYPE, status = ExecutionGoalStatus.PENDING),
+            ),
+        )
+        assertEquals(2, replanned.size)
+        assertEquals("g1", replanned[0].id)
+        assertEquals(ExecutionGoalStatus.VERIFIED, replanned[0].status)
+        assertEquals("g2_alt", replanned[1].id)
+    }
+
+    @Test
+    fun memoryStore_supportsNewExecutionMemoryTypesWithoutBreakingLegacyV1Records() = runTest {
+        val legacyChat = LavaMemoryRecord(
+            id = "msg_legacy_1",
+            memoryType = LavaMemoryTypes.CONVERSATION,
+            sessionId = "old",
+            role = "USER",
+            content = "Legacy user chat",
+        )
+        val fakeDao = InMemoryLavaMemoryDao(mutableListOf(legacyChat))
+        val store = LavaMemoryStore(dao = fakeDao, visualRefsDir = null)
+        store.saveExecutionCheckpoint("Chrome par Minecraft search karo", "g2 verified (2/3)", "s1")
+        // Verify legacy chat still intact alongside new memory types
+        assertEquals("Legacy user chat", fakeDao.getById("msg_legacy_1")?.content)
+        assertEquals(LavaMemoryTypes.EXECUTION_CHECKPOINT, fakeDao.getById("checkpoint_latest")?.memoryType)
     }
 
     private class InMemoryLavaMemoryDao(
