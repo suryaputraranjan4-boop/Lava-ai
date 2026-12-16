@@ -215,6 +215,9 @@ data class VerifiedFileArtifact(
     val isPartialTemp: Boolean = false,
     val lastModifiedMs: Long = 0L,
 ) {
+    val isCompleteCandidate: Boolean
+        get() = !isPartialTemp && sizeBytes > 0L && !hasPartialExtension(name)
+
     companion object {
         private val partialExtensions = setOf(
             ".crdownload",
