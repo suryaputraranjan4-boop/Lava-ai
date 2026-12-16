@@ -63,7 +63,18 @@ android {
     compose = true
     buildConfig = true
   }
-  testOptions { unitTests { isIncludeAndroidResources = true } }
+  testOptions {
+    unitTests {
+      isIncludeAndroidResources = true
+      all { test ->
+        val cachedAndroidAllDir = file("/home/appuser/.m2/repository/org/robolectric/android-all-instrumented/16-robolectric-13921718-i7")
+        if (cachedAndroidAllDir.isDirectory) {
+          test.systemProperty("robolectric.offline", "true")
+          test.systemProperty("robolectric.dependency.dir", cachedAndroidAllDir.absolutePath)
+        }
+      }
+    }
+  }
   dependenciesInfo {
     includeInApk = false
     includeInBundle = true
@@ -126,7 +137,7 @@ dependencies {
   implementation(libs.okhttp)
   implementation(libs.play.services.auth)
   implementation(libs.androidx.documentfile)
-  implementation(libs.opencv)
+  // implementation(libs.opencv)
   implementation(libs.mlkit.text.recognition)
   // implementation(libs.play.services.location)
   // implementation(libs.retrofit)

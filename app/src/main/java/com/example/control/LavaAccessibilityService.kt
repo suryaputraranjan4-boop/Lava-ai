@@ -2251,6 +2251,137 @@ class LavaAccessibilityService : AccessibilityService() {
         }
     }
 
+    /**
+     * Finds a prompt input field (e.g. Gemini "Ask Gemini" composer) inside [targetPackage],
+     * injects [promptText] via Accessibility, and submits if [submitAfterTyping] is true.
+     */
+    suspend fun findAndTypeIntoPromptInput(
+        promptText: String,
+        targetPackage: String?,
+        geometry: DisplayGeometry,
+        submitAfterTyping: Boolean = true,
+    ): Pair<Boolean, String> {
+        val screenRect = Rect(0, 0, geometry.widthPx, geometry.heightPx)
+
+        fun collectAll(): Pair<List<AccessibilityNodeInfo>, List<UiElementSnapshot>> {
+            val liveNodes = ArrayList<AccessibilityNodeInfo>(80)
+            val snapshots = ArrayList<UiElementSnapshot>(80)
+            collectActiveRoots().forEach { root ->
+                collectInteractiveNodes(root, screenRect, liveNodes, snapshots, depth = 0)
+            }
+            return liveNodes to snapshots
+        }
+
+        fun matchesPkg(pkg: String?): Boolean =
+            targetPackage.isNullOrBlank() || pkg.isNullOrBlank() || pkg.equals(targetPackage, ignoreCase = true)
+
+        var editableNode: AccessibilityNodeInfo? = null
+        var editableSnap: UiElementSnapshot? = null
+        for (attempt in 0 until 16) {
+            val (liveNodes, snapshots) = collectAll()
+            var bestIdx = -1
+            var bestScore = 0
+            snapshots.forEachIndexed { idx, snap ->
+                if (!snap.isEnabled || !matchesPkg(snap.packageName)) return@forEachIndexed
+                val isEdit = snap.isEditable || snap.className?.contains("EditText", ignoreCase = true) == true
+                if (!isEdit) return@forEachIndexed
+                val idLow = snap.viewIdResourceName?.substringAfterLast('/')?.lowercase(Locale.US).orEmpty()
+                val hintLow = snap.hintText?.lowercase(Locale.US).orEmpty()
+                val descLow = snap.contentDescription?.lowercase(Locale.US).orEmpty()
+                var score = 50
+                if (idLow.contains("prompt") || idLow.contains("input") || idLow.contains("entry") || idLow.contains("query")) score += 60
+                if (hintLow.contains("ask") || hintLow.contains("prompt") || hintLow.contains("message") || descLow.contains("prompt")) score += 50
+                if (snap.centerY > geometry.heightPx * 0.45f) score += 20
+                if (score > bestScore) {
+                    bestScore = score
+                    bestIdx = idx
+                }
+            }
+            if (bestIdx >= 0) {
+                editableNode = liveNodes.getOrNull(bestIdx)
+                editableSnap = snapshots[bestIdx]
+                break
+            }
+            if (attempt == 3) {
+                val triggerIdx = snapshots.indexOfFirst { s ->
+                    s.isEnabled && matchesPkg(s.packageName) && (s.isClickable || s.parentClickable) &&
+                        listOfNotNull(s.text, s.contentDescription, s.hintText).any { lbl ->
+                            val low = lbl.lowercase(Locale.US)
+                            low.contains("ask gemini") || low.contains("enter a prompt") || low.contains("ask anything")
+                        }
+                }
+                if (triggerIdx >= 0) {
+                    val tSnap = snapshots[triggerIdx]
+                    performNativeClick(liveNodes.getOrNull(triggerIdx)) ||
+                        performTap(tSnap.centerX.toFloat(), tSnap.centerY.toFloat(), 65L)
+                }
+            }
+            if (attempt < 15) delay(100L)
+        }
+
+        val inputNode = editableNode ?: findInputTargetNode()
+            ?: return false to "Could not find a prompt input box on screen."
+
+        performNativeClick(inputNode)
+        inputNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, promptText)
+        }
+        if (!inputNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+            return false to "Could not enter prompt text into input field."
+        }
+
+        if (!submitAfterTyping) {
+            return true to "Entered prompt into input box."
+        }
+
+        delay(120L)
+        val beforeDigest = captureScreenStateSnapshot(geometry)?.digest
+        val (liveAfter, snapsAfter) = collectAll()
+        var sendIdx = -1
+        var sendScore = 0
+        snapsAfter.forEachIndexed { idx, snap ->
+            if (!snap.isEnabled || snap.isEditable || !matchesPkg(snap.packageName)) return@forEachIndexed
+            val idLow = snap.viewIdResourceName?.substringAfterLast('/')?.lowercase(Locale.US).orEmpty()
+            val textLow = snap.text?.trim()?.lowercase(Locale.US).orEmpty()
+            val descLow = snap.contentDescription?.trim()?.lowercase(Locale.US).orEmpty()
+            val combined = "$idLow $textLow $descLow"
+            if (combined.contains("mic") || combined.contains("voice") || combined.contains("live") ||
+                combined.contains("camera") || combined.contains("gallery") || combined.contains("attach")
+            ) {
+                return@forEachIndexed
+            }
+            var score = 0
+            if (idLow.contains("send") || idLow.contains("submit")) score += 140
+            if (descLow == "send" || descLow == "submit" || descLow == "send prompt" || textLow == "send") score += 130
+            if (score == 0 && editableSnap != null && (snap.canNativeClick || snap.isClickable || snap.parentClickable)) {
+                val sameRow = abs(snap.centerY - editableSnap.centerY) <= kotlin.math.max(editableSnap.height * 1.2f, 110f)
+                if (sameRow && snap.centerX > geometry.widthPx * 0.72f) score = 75
+            }
+            if (score > sendScore) {
+                sendScore = score
+                sendIdx = idx
+            }
+        }
+
+        if (sendIdx >= 0) {
+            val sSnap = snapsAfter[sendIdx]
+            performNativeClick(liveAfter.getOrNull(sendIdx)) ||
+                performTap(sSnap.centerX.toFloat(), sSnap.centerY.toFloat(), 80L)
+        } else if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            inputNode.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+        }
+
+        repeat(8) {
+            delay(100L)
+            val afterDigest = captureScreenStateSnapshot(geometry)?.digest
+            if (beforeDigest != null && afterDigest != null && afterDigest != beforeDigest) {
+                return true to "Entered prompt and submitted."
+            }
+        }
+        return true to "Entered prompt into app input box."
+    }
+
     private fun clampToActiveDisplay(x: Float, y: Float): Pair<Float, Float>? {
         if (!x.isFinite() || !y.isFinite()) return null
         val geometry = PrecisionCoordinateMapper.currentDisplayGeometry(this)

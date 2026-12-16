@@ -154,6 +154,44 @@ class LavaVisualizationOverlayManager(
         return true
     }
 
+    fun showCircleHighlightOverlay(
+        targetLabel: String,
+        bounds: com.example.screen.PixelBounds?,
+        centerX: Int,
+        centerY: Int,
+        widthPx: Int,
+        heightPx: Int,
+    ): Boolean {
+        if (!hasOverlayPermission()) return false
+        val safeW = widthPx.coerceAtLeast(1).toFloat()
+        val safeH = heightPx.coerceAtLeast(1).toFloat()
+        val normRect = if (bounds != null) {
+            NormRect(
+                left = (bounds.left.toFloat() / safeW).coerceIn(0.01f, 0.96f),
+                top = (bounds.top.toFloat() / safeH).coerceIn(0.01f, 0.96f),
+                right = (bounds.right.toFloat() / safeW).coerceIn(0.03f, 0.99f),
+                bottom = (bounds.bottom.toFloat() / safeH).coerceIn(0.03f, 0.99f),
+            ).clamped()
+        } else {
+            val cx = (centerX.toFloat() / safeW).coerceIn(0.06f, 0.94f)
+            val cy = (centerY.toFloat() / safeH).coerceIn(0.06f, 0.94f)
+            NormRect(cx - 0.06f, cy - 0.04f, cx + 0.06f, cy + 0.04f).clamped()
+        }
+        val ringMark = ScreenMark(
+            id = "circle_${System.currentTimeMillis()}",
+            kind = ScreenMarkKind.RING,
+            bounds = normRect,
+            label = targetLabel.ifBlank { "Target" },
+            tone = LavaVisualTone.MOLTEN_ORANGE,
+        )
+        runOnMain {
+            ensureInkCanvasAttached()
+            inkView?.setCaption("Locate", targetLabel.ifBlank { "Target element" })
+            inkView?.playBeatMarks(listOf(ringMark), clearPreviousMarks = true)
+        }
+        return true
+    }
+
     fun setAnalyzing(mode: VisualizationMode, statusText: String = "Understanding visible screen…") {
         if (!hasOverlayPermission()) return
         playbackJob?.cancel()

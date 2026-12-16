@@ -23,10 +23,20 @@ data class ContactMatch(
     val source: String = "Device Contacts",
 )
 
+sealed class ContactResolutionOutcome {
+    data class Unique(val contact: ContactMatch) : ContactResolutionOutcome()
+    data class Ambiguous(
+        val candidates: List<ContactMatch>,
+        val clarificationMessage: String,
+    ) : ContactResolutionOutcome()
+    data class NotFound(val reason: String) : ContactResolutionOutcome()
+}
+
 data class CommunicationResult(
     val success: Boolean,
     val message: String,
     val requiresManualSendStep: Boolean = false,
+    val isAmbiguous: Boolean = false,
 )
 
 /**
@@ -142,6 +152,30 @@ class CommunicationWorkflowController(
                 CommunicationResult(false, "Unable to open WhatsApp: ${err.message}")
             }
         }
+
+    suspend fun shareMediaToWhatsApp(
+        recipient: String,
+        mediaUri: Uri,
+        mimeType: String,
+        caption: String,
+    ): CommunicationResult = withContext(Dispatchers.IO) {
+        val waPkg = installedWhatsAppPackage() ?: "com.whatsapp"
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = mimeType.ifBlank { "image/*" }
+            putExtra(Intent.EXTRA_STREAM, mediaUri)
+            if (caption.isNotBlank()) {
+                putExtra(Intent.EXTRA_TEXT, caption)
+            }
+            setPackage(waPkg)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        runCatching {
+            context.startActivity(intent)
+            CommunicationResult(true, "Shared media to WhatsApp for $recipient.", requiresManualSendStep = true)
+        }.getOrElse { err ->
+            CommunicationResult(false, "Failed sharing media to WhatsApp: ${err.message}")
+        }
+    }
 
     suspend fun prepareSmsMessage(recipient: String, message: String): CommunicationResult =
         withContext(Dispatchers.IO) {
@@ -345,6 +379,29 @@ class CommunicationWorkflowController(
                 return defaultCountryCode + digits
             }
             return digits
+        }
+
+        fun resolveUniqueContactFromCandidates(
+            query: String,
+            matches: List<ContactMatch>,
+        ): ContactResolutionOutcome {
+            val q = query.trim().lowercase(Locale.US)
+            if (matches.isEmpty()) return ContactResolutionOutcome.NotFound("No contacts matched '$query'.")
+            val filtered = matches.filter {
+                it.displayName.lowercase(Locale.US).contains(q) || it.phoneNumber.contains(q)
+            }
+            if (filtered.isEmpty()) return ContactResolutionOutcome.NotFound("No contacts matched '$query'.")
+            val distinctNumbers = filtered.distinctBy { normalizePhoneDigits(it.phoneNumber) }
+            if (distinctNumbers.size == 1) {
+                return ContactResolutionOutcome.Unique(distinctNumbers.first())
+            }
+            val exact = filtered.filter { it.displayName.equals(q, ignoreCase = true) }
+            if (exact.size == 1) return ContactResolutionOutcome.Unique(exact.first())
+            if (filtered.size == 1) return ContactResolutionOutcome.Unique(filtered.first())
+            return ContactResolutionOutcome.Ambiguous(
+                candidates = filtered,
+                clarificationMessage = "Multiple contacts match '$query': ${filtered.joinToString(", ") { it.displayName }}. Please specify which one.",
+            )
         }
 
         fun parseGoogleContactsLines(raw: String): List<ContactMatch> {

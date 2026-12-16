@@ -1,13 +1,68 @@
 package com.example.execution
 
 import com.example.control.UiElementSnapshot
+import com.example.model.InstalledAppInfo
+import com.example.model.ScrollDirection
+import com.example.screen.PixelBounds
 import com.example.screen.RecognitionLevel
 import java.util.Locale
 
 /**
+ * Canonical normalized action set shared across ALL command entry points:
+ * local deterministic NLP, Gemini Flash JSON planner, streaming transcripts, and Gemini Live tool calls.
+ */
+enum class CanonicalActionType {
+    OPEN_APP,
+    OPEN_URL,
+    SEARCH,
+    FIND,
+    CLICK,
+    TYPE,
+    SUBMIT,
+    SCROLL,
+    SWIPE,
+    BACK,
+    HOME,
+    CALL,
+    SEND_MESSAGE,
+    SHARE,
+    DOWNLOAD,
+    WAIT,
+    VERIFY,
+    OPEN_FILE,
+    ATTACH_FILE,
+    NOTIFICATION_PANEL,
+}
+
+/**
+ * Universal action vocabulary used by [UniversalExecutionCoordinator].
+ */
+enum class UniversalActionType {
+    OPEN_APP,
+    OPEN_URL,
+    TYPE,
+    SUBMIT,
+    CLICK,
+    LONG_PRESS,
+    FIND_ELEMENT,
+    SELECT_ITEM,
+    SCROLL,
+    SWIPE,
+    BACK,
+    HOME,
+    CALL,
+    MESSAGE_SEND,
+    SHARE,
+    DOWNLOAD,
+    WAIT,
+    VERIFY,
+    OPEN_FILE,
+    ATTACH_FILE,
+    NOTIFICATION_PANEL,
+}
+
+/**
  * Universal semantic UI roles shared across ALL applications (zero app-specific automation rules).
- * Roles are inferred from live Accessibility + context + visual evidence, falling back to [UNKNOWN]
- * whenever evidence is insufficient.
  */
 enum class SemanticUiRole {
     BUTTON,
@@ -52,9 +107,134 @@ enum class VerificationStatus {
     UNKNOWN,
 }
 
+enum class ExecutionGoalStatus {
+    PENDING,
+    IN_PROGRESS,
+    VERIFIED,
+    FAILED,
+    SKIPPED,
+    BLOCKED_CONFIRMATION,
+}
+
+enum class DirectRouteKind {
+    NONE,
+    LAUNCH_APP_INTENT,
+    ACTION_VIEW_URL,
+    ACTION_VIEW_SEARCH_URL,
+    ANDROID_IN_APP_SEARCH_INTENT,
+    DIRECT_WHATSAPP_CHAT,
+    DIRECT_SMS_CHAT,
+    DIRECT_PHONE_CALL,
+    SYSTEM_BACK_OR_HOME,
+    NOTIFICATION_PANEL_INTENT,
+}
+
+data class DirectRouteContext(
+    val installedApps: List<InstalledAppInfo> = emptyList(),
+    val activePackage: String? = null,
+    val failedRoutesForGoal: Set<DirectRouteKind> = emptySet(),
+    val explicitDestinationRequested: Boolean = false,
+)
+
+data class DirectRouteDecision(
+    val supported: Boolean,
+    val routeKind: DirectRouteKind = DirectRouteKind.NONE,
+    val reason: String = "",
+)
+
+data class ScreenTarget(
+    val recognitionMethod: RecognitionLevel,
+    val pixelX: Int,
+    val pixelY: Int,
+    val bounds: PixelBounds? = null,
+    val textOrLabel: String? = null,
+    val semanticRole: SemanticUiRole = SemanticUiRole.UNKNOWN,
+    val confidence: Float = 0f,
+    val isValidated: Boolean = true,
+    val isAmbiguous: Boolean = false,
+    val reason: String = "",
+)
+
+data class ActionRequest(
+    val actionType: UniversalActionType,
+    val target: ScreenTarget? = null,
+    val targetQuery: String? = null,
+    val targetRole: SemanticUiRole = SemanticUiRole.UNKNOWN,
+    val inputText: String? = null,
+    val parameters: Map<String, String> = emptyMap(),
+    val expectedResult: String = "",
+    val preconditions: List<String> = emptyList(),
+)
+
+data class ActionResult(
+    val dispatched: Boolean,
+    val detail: String,
+    val targetPackage: String? = null,
+    val errorReason: String? = null,
+)
+
+data class VerificationResult(
+    val status: VerificationStatus,
+    val summary: String,
+    val observedPackage: String? = null,
+)
+
+data class ExecutionGoal(
+    val id: String,
+    val index: Int,
+    val description: String,
+    val actionType: UniversalActionType,
+    val targetAppQuery: String? = null,
+    val targetAppPackage: String? = null,
+    val targetElementQuery: String? = null,
+    val targetRole: SemanticUiRole = SemanticUiRole.UNKNOWN,
+    val inputText: String? = null,
+    val destinationUrlOrDeepLink: String? = null,
+    val recipient: String? = null,
+    val scrollDirection: ScrollDirection? = null,
+    val expectedResult: String = "",
+    val preconditions: List<String> = emptyList(),
+    val dependencies: List<String> = emptyList(),
+    val requiresConfirmation: Boolean = false,
+    val status: ExecutionGoalStatus = ExecutionGoalStatus.PENDING,
+    val retryCount: Int = 0,
+)
+
+data class StructuredCommandIntent(
+    val originalCommand: String,
+    val desiredOutcome: String,
+    val isDeterministicRoutable: Boolean,
+    val explicitDestinationRequested: Boolean = false,
+    val steps: List<ExecutionStep> = emptyList(),
+)
+
+data class VerifiedFileArtifact(
+    val name: String,
+    val uriOrPath: String,
+    val sizeBytes: Long = 0L,
+    val isPartialTemp: Boolean = false,
+    val lastModifiedMs: Long = 0L,
+) {
+    companion object {
+        private val partialExtensions = setOf(
+            ".crdownload",
+            ".part",
+            ".tmp",
+            ".download",
+            ".partial",
+            ".temp",
+            ".uploading",
+        )
+
+        fun hasPartialExtension(fileName: String): Boolean {
+            val lower = fileName.trim().lowercase(Locale.US)
+            return partialExtensions.any { lower.endsWith(it) }
+        }
+    }
+}
+
 /**
- * Compact live execution progress state published to [com.example.model.LavaAssistantUiState]
- * and rendered inside the existing UI without touching any audio/voice presentation.
+ * Compact live execution progress state published to [com.example.model.LavaAssistantUiState].
  */
 data class ExecutionProgressSnapshot(
     val taskCommand: String,
@@ -70,6 +250,121 @@ data class ExecutionProgressSnapshot(
     val isBlockedWaitingUser: Boolean = false,
     val blockerPrompt: String? = null,
 )
+
+/**
+ * Single unified bridge from raw text to [StructuredCommandIntent] via [StepExecutionPlanner].
+ */
+object UniversalCommandRouter {
+    fun parseCommand(
+        rawCommand: String,
+        installedApps: List<InstalledAppInfo> = emptyList(),
+    ): StructuredCommandIntent {
+        val classification = StepExecutionPlanner.classify(rawCommand, installedApps)
+        return when (classification) {
+            is CommandClassification.ActionPlan -> StructuredCommandIntent(
+                originalCommand = rawCommand,
+                desiredOutcome = classification.task.summaryTitle,
+                isDeterministicRoutable = true,
+                explicitDestinationRequested = StepExecutionPlanner.isBrowserAppQueryOrPackage(rawCommand),
+                steps = classification.task.steps,
+            )
+            else -> StructuredCommandIntent(
+                originalCommand = rawCommand,
+                desiredOutcome = rawCommand,
+                isDeterministicRoutable = false,
+            )
+        }
+    }
+}
+
+object DynamicGoalPlanner {
+    fun buildInitialPlan(intent: StructuredCommandIntent): List<ExecutionGoal> {
+        val prevIds = mutableListOf<String>()
+        return intent.steps.mapIndexed { idx, step ->
+            val id = step.id.ifBlank { "goal_${idx + 1}" }
+            val actionType = when (step.actionKind) {
+                StepActionKind.OPEN_APP -> UniversalActionType.OPEN_APP
+                StepActionKind.OPEN_URL,
+                StepActionKind.OPEN_BROWSER_SEARCH_URL -> UniversalActionType.OPEN_URL
+                StepActionKind.TYPE_TEXT,
+                StepActionKind.TYPE_INTO_MESSAGE_BOX,
+                StepActionKind.IN_APP_SEARCH_INTENT,
+                StepActionKind.IN_APP_UI_SEARCH -> UniversalActionType.TYPE
+                StepActionKind.SCROLL_SCREEN -> UniversalActionType.SCROLL
+                StepActionKind.SWIPE_SCREEN -> UniversalActionType.SWIPE
+                StepActionKind.NAVIGATE_BACK -> UniversalActionType.BACK
+                StepActionKind.NAVIGATE_HOME -> UniversalActionType.HOME
+                StepActionKind.DIRECT_PHONE_CALL -> UniversalActionType.CALL
+                StepActionKind.DIRECT_WHATSAPP_CHAT,
+                StepActionKind.DIRECT_SMS_CHAT,
+                StepActionKind.CLICK_SEND_BUTTON -> UniversalActionType.MESSAGE_SEND
+                StepActionKind.SHARE_WHATSAPP_MEDIA -> UniversalActionType.SHARE
+                StepActionKind.WAIT_SETTLE,
+                StepActionKind.WAIT_FOR_CONDITION -> UniversalActionType.WAIT
+                StepActionKind.VERIFY_CONDITION -> UniversalActionType.VERIFY
+                StepActionKind.OPEN_FILE -> UniversalActionType.OPEN_FILE
+                StepActionKind.ATTACH_FILE -> UniversalActionType.ATTACH_FILE
+                StepActionKind.DOWNLOAD_FILE -> UniversalActionType.DOWNLOAD
+                StepActionKind.NOTIFICATION_PANEL -> UniversalActionType.NOTIFICATION_PANEL
+                else -> UniversalActionType.CLICK
+            }
+            val deps = if (step.dependencies.isNotEmpty()) step.dependencies else prevIds.lastOrNull()?.let { listOf(it) }.orEmpty()
+            prevIds.add(id)
+            ExecutionGoal(
+                id = id,
+                index = idx + 1,
+                description = step.title,
+                actionType = actionType,
+                targetAppQuery = step.targetAppQuery,
+                targetAppPackage = step.targetPackage,
+                targetElementQuery = step.targetElementQuery,
+                targetRole = when (step.actionKind) {
+                    StepActionKind.IN_APP_UI_SEARCH, StepActionKind.IN_APP_SEARCH_INTENT -> SemanticUiRole.SEARCH_INPUT
+                    StepActionKind.TYPE_INTO_MESSAGE_BOX -> SemanticUiRole.MESSAGE_COMPOSER
+                    StepActionKind.CLICK_SEND_BUTTON -> SemanticUiRole.SEND_BUTTON
+                    StepActionKind.TYPE_TEXT -> SemanticUiRole.TEXT_INPUT
+                    else -> SemanticUiRole.UNKNOWN
+                },
+                inputText = step.textPayload,
+                destinationUrlOrDeepLink = step.url,
+                recipient = step.recipient,
+                scrollDirection = step.scrollDirection,
+                dependencies = deps,
+                requiresConfirmation = step.requiresConfirmation,
+            )
+        }
+    }
+}
+
+object DirectActionResolver {
+    fun evaluateForGoal(goal: ExecutionGoal, context: DirectRouteContext): DirectRouteDecision {
+        val candidate = when (goal.actionType) {
+            UniversalActionType.OPEN_APP -> DirectRouteKind.LAUNCH_APP_INTENT
+            UniversalActionType.OPEN_URL -> if (goal.destinationUrlOrDeepLink?.contains("search") == true) {
+                DirectRouteKind.ACTION_VIEW_SEARCH_URL
+            } else {
+                DirectRouteKind.ACTION_VIEW_URL
+            }
+            UniversalActionType.TYPE -> if (!goal.targetAppPackage.isNullOrBlank() &&
+                !StepExecutionPlanner.isBrowserAppQueryOrPackage(goal.targetAppPackage) &&
+                goal.targetRole == SemanticUiRole.SEARCH_INPUT
+            ) {
+                DirectRouteKind.ANDROID_IN_APP_SEARCH_INTENT
+            } else {
+                DirectRouteKind.NONE
+            }
+            UniversalActionType.CALL -> DirectRouteKind.DIRECT_PHONE_CALL
+            UniversalActionType.MESSAGE_SEND -> DirectRouteKind.DIRECT_WHATSAPP_CHAT
+            UniversalActionType.BACK, UniversalActionType.HOME -> DirectRouteKind.SYSTEM_BACK_OR_HOME
+            UniversalActionType.NOTIFICATION_PANEL -> DirectRouteKind.NOTIFICATION_PANEL_INTENT
+            else -> DirectRouteKind.NONE
+        }
+        if (candidate == DirectRouteKind.NONE || candidate in context.failedRoutesForGoal) {
+            return DirectRouteDecision(supported = false, routeKind = DirectRouteKind.NONE, reason = "No direct route available")
+        }
+        return DirectRouteDecision(supported = true, routeKind = candidate, reason = "Supported via $candidate")
+    }
+}
 
 /**
  * Universal semantic UI classifier shared across every application.
@@ -139,7 +434,6 @@ object UniversalSemanticClassifier {
             return SemanticUiRole.TEXT_INPUT
         }
 
-        // Non-editable clickable URL/search containers (e.g. collapsed browser URL bar, toolbar menu_search icon, or Search tab/pill).
         if (element.isClickable && addressTokens.any { combined.contains(it) }) {
             return SemanticUiRole.ADDRESS_INPUT
         }
@@ -183,11 +477,6 @@ object UniversalSemanticClassifier {
         return SemanticUiRole.UNKNOWN
     }
 
-    /**
-     * Checks whether a candidate node's semantic role is safely compatible with [expectedRole].
-     * Strictly prevents typing search text into a message composer, URLs into a generic field,
-     * or tapping microphone/voice buttons when targeting search/text fields.
-     */
     fun isRoleCompatible(candidateRole: SemanticUiRole, expectedRole: SemanticUiRole): Boolean {
         if (expectedRole == SemanticUiRole.UNKNOWN) return true
         if (candidateRole == expectedRole) return true

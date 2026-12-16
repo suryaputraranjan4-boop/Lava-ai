@@ -548,6 +548,79 @@ class LavaFileManager(
         return found.sortedByDescending { it.lastModifiedMs }
     }
 
+    fun findLatestDownloadedImageUri(
+        minTimestampMs: Long = 0L,
+        maxResults: Int = 20,
+    ): MediaStoreImageCandidate? {
+        val candidates = mutableListOf<MediaStoreImageCandidate>()
+        val minSec = if (minTimestampMs > 0L) minTimestampMs / 1000L else 0L
+        val relativePathColName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            MediaStore.MediaColumns.RELATIVE_PATH
+        } else {
+            null
+        }
+        val projection = buildList {
+            add(MediaStore.MediaColumns._ID)
+            add(MediaStore.MediaColumns.DISPLAY_NAME)
+            add(MediaStore.MediaColumns.MIME_TYPE)
+            add(MediaStore.MediaColumns.DATE_ADDED)
+            add(MediaStore.MediaColumns.DATE_MODIFIED)
+            if (relativePathColName != null) add(relativePathColName)
+        }.toTypedArray()
+
+        fun queryCollection(collectionUri: Uri, imageOnly: Boolean) {
+            runCatching {
+                context.contentResolver.query(
+                    collectionUri,
+                    projection,
+                    null,
+                    null,
+                    "${MediaStore.MediaColumns.DATE_MODIFIED} DESC",
+                )?.use { cursor ->
+                    val idCol = cursor.getColumnIndex(MediaStore.MediaColumns._ID)
+                    val nameCol = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                    val mimeCol = cursor.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE)
+                    val addedCol = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_ADDED)
+                    val modCol = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED)
+                    val relCol = if (relativePathColName != null) cursor.getColumnIndex(relativePathColName) else -1
+                    while (cursor.moveToNext() && candidates.size < maxResults) {
+                        val id = if (idCol >= 0) cursor.getLong(idCol) else continue
+                        val displayName = if (nameCol >= 0) cursor.getString(nameCol).orEmpty() else ""
+                        val mimeType = if (mimeCol >= 0) cursor.getString(mimeCol).orEmpty() else ""
+                        if (displayName.isBlank()) continue
+                        if (!imageOnly && !mimeType.startsWith("image/", ignoreCase = true) &&
+                            !displayName.lowercase(Locale.US).let {
+                                it.endsWith(".png") || it.endsWith(".jpg") || it.endsWith(".jpeg") || it.endsWith(".webp")
+                            }
+                        ) {
+                            continue
+                        }
+                        val dateAdded = if (addedCol >= 0) cursor.getLong(addedCol) else 0L
+                        val dateModified = if (modCol >= 0) cursor.getLong(modCol) else 0L
+                        val relPath = if (relCol >= 0) cursor.getString(relCol).orEmpty() else ""
+                        val itemUri = Uri.withAppendedPath(collectionUri, id.toString()).toString()
+                        candidates.add(
+                            MediaStoreImageCandidate(
+                                contentUriString = itemUri,
+                                mimeType = mimeType.ifBlank { "image/*" },
+                                displayName = displayName,
+                                dateAddedSec = dateAdded,
+                                dateModifiedSec = dateModified,
+                                relativePath = relPath,
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        queryCollection(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, imageOnly = true)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && candidates.size < maxResults) {
+            queryCollection(MediaStore.Downloads.EXTERNAL_CONTENT_URI, imageOnly = false)
+        }
+        return selectLatestMediaCandidate(candidates, minTimestampSec = minSec)
+    }
+
     private fun collectMatchingDocFiles(
         dir: DocumentFile,
         hintLower: String,
@@ -764,6 +837,41 @@ class LavaFileManager(
 
     companion object {
         private const val MAX_READ_BYTES = 8L * 1024L * 1024L
+
+        data class MediaStoreImageCandidate(
+            val contentUriString: String,
+            val mimeType: String,
+            val displayName: String,
+            val dateAddedSec: Long = 0L,
+            val dateModifiedSec: Long = 0L,
+            val relativePath: String = "",
+        )
+
+        fun selectLatestMediaCandidate(
+            candidates: List<MediaStoreImageCandidate>,
+            minTimestampSec: Long = 0L,
+        ): MediaStoreImageCandidate? {
+            return candidates
+                .asSequence()
+                .filter { it.contentUriString.startsWith("content://") }
+                .filter { !com.example.execution.VerifiedFileArtifact.hasPartialExtension(it.displayName) }
+                .filter { cand ->
+                    if (minTimestampSec <= 0L) {
+                        true
+                    } else {
+                        maxOf(cand.dateAddedSec, cand.dateModifiedSec) >= minTimestampSec
+                    }
+                }
+                .sortedWith(
+                    compareByDescending<MediaStoreImageCandidate> { maxOf(it.dateAddedSec, it.dateModifiedSec) }
+                        .thenByDescending {
+                            val rel = it.relativePath.lowercase(Locale.US)
+                            val name = it.displayName.lowercase(Locale.US)
+                            rel.contains("gemini") || name.contains("gemini")
+                        }
+                )
+                .firstOrNull()
+        }
 
         fun sanitizeRelativePath(raw: String): String? {
             if (raw.contains('\u0000')) return null

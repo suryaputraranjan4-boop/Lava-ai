@@ -13,6 +13,18 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
+data class PixelBounds(
+    val left: Int,
+    val top: Int,
+    val right: Int,
+    val bottom: Int,
+) {
+    val width: Int get() = (right - left).coerceAtLeast(0)
+    val height: Int get() = (bottom - top).coerceAtLeast(0)
+    val centerX: Int get() = left + (width / 2)
+    val centerY: Int get() = top + (height / 2)
+}
+
 data class DisplayGeometry(
     val widthPx: Int,
     val heightPx: Int,
