@@ -53,25 +53,6 @@ data class WaitConditionSpec(
     val stallTimeoutMs: Long = 3 * 60_000L,
 )
 
-data class VerifiedFileArtifact(
-    val name: String,
-    val uriOrPath: String,
-    val sizeBytes: Long,
-    val isPartialTemp: Boolean = false,
-    val lastModifiedMs: Long = 0L,
-) {
-    val isCompleteCandidate: Boolean
-        get() = !isPartialTemp && sizeBytes > 0L && !hasPartialExtension(name)
-
-    companion object {
-        private val partialExtensions = listOf(".crdownload", ".part", ".tmp", ".download", ".partial")
-        fun hasPartialExtension(fileName: String): Boolean {
-            val low = fileName.trim().lowercase(Locale.US)
-            return partialExtensions.any { low.endsWith(it) }
-        }
-    }
-}
-
 /**
  * Multi-source observation snapshot collected at each Waiting Operation Interval tick.
  * Combines live Accessibility tree text, active Android notifications, filesystem/DownloadManager
