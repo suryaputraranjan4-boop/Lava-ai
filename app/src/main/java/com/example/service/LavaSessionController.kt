@@ -1029,6 +1029,16 @@ class LavaSessionController private constructor(
         }
     }
 
+    suspend fun onScheduledAlarmTriggered(taskId: String) {
+        val task = memoryStore.getScheduledTimeTask(taskId) ?: return
+        if (task.status != com.example.execution.ScheduledTaskStatus.TRIGGERED || task.isReminderOnly) return
+        val command = task.followUpTaskJson.ifBlank { task.originalCommand }.trim()
+        if (command.isEmpty()) return
+        withContext(Dispatchers.Main.immediate) {
+            submitTextCommand(command)
+        }
+    }
+
     fun submitTextCommand(commandText: String) {
         val trimmed = commandText.trim()
         if (trimmed.isEmpty()) return
